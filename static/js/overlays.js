@@ -3,7 +3,7 @@
    overlays.js — 浮层：确认框 / 应用编辑模态 / 日志抽屉
    ============================================================ */
 import { $, el, setText, setChildren, icon, escapeHtml,
-  post, put, del, act, toast, state, openLayer, closeLayer,
+  post, postReadonly, put, del, act, toast, state, openLayer, closeLayer,
   GLYPHS, findApp, bumpMutationEpoch, hasCapability,
   platformPresentation, currentPlatform } from './core.js';
 import { lifecyclePayload, lifecycleSnapshot, sameLifecycleGeneration,
@@ -260,6 +260,12 @@ let pendingAttach = null;     // 从服务监控添加时待认领的来源进�
 let detectingProject = false; // 认领流程必须等项目命令识别完成后再允许保存
 let selectedCommandSpec = null;
 let selectedCompatibility = null;
+let commandSpecSource = null; // 'stored' | 'picker' | 'detect' | 'parsed' | null
+let commandParseSeq = 0;
+let commandParseTimer = null;
+let commandParseMode = null;  // 'text' | 'context' | null
+let commandSpecDirty = false;
+let contextValidationDirty = false;
 let scheduledTaskRows = [];
 let dockerResourceRows = [];
 
@@ -331,7 +337,7 @@ function syncScheduledTaskMode({ inferKind = false } = {}) {
   const program = modalKind === 'program';
   const elevatedTask = modalKind === 'task' && fElevated.checked
     && currentPlatform() === 'windows' && !external;
-  const wasExternal = fCmd.readOnly;
+  const wasExternal = cwdField.hidden;
   cwdField.hidden = external;
   detectPanel.hidden = external || detectPanel.hidden;
   btnPickScript.hidden = external;
@@ -342,6 +348,7 @@ function syncScheduledTaskMode({ inferKind = false } = {}) {
     fCwd.value = '';
     fPort.value = '';
     fCmd.value = scheduledTaskCommand(path);
+    resetCommandParse();
     setStructuredCommand(null, { status: 'ready', reasons: [] });
     const row = scheduledTaskRows.find(task => task.path === path);
     if (!fName.value.trim() && row) fName.value = row.name || row.path || '';
@@ -351,6 +358,7 @@ function syncScheduledTaskMode({ inferKind = false } = {}) {
     fCwd.value = docker.kind === 'compose' ? docker.workingDir || '' : '';
     fPort.value = '';
     fCmd.value = dockerResourceCommand(docker);
+    resetCommandParse();
     setStructuredCommand(null, { status: 'ready', reasons: [] });
     const row = dockerResourceRows.find(item => item.key === dockerResourceKey(docker));
     if (!fName.value.trim() && row) {
@@ -359,6 +367,7 @@ function syncScheduledTaskMode({ inferKind = false } = {}) {
     if (inferKind) setModalKind('service');
   } else if (wasExternal && !program) {
     fCmd.value = '';
+    resetCommandParse();
     setStructuredCommand(null, null);
   }
   setText(fCmdLabel, scheduled ? '计划任务入口' : docker ? 'Docker 启动入口'
@@ -490,16 +499,152 @@ function renderCommandCompatibility() {
   commandCompatibility.hidden = false;
 }
 
-function setStructuredCommand(commandSpec, compatibility) {
+function setStructuredCommand(commandSpec, compatibility, source = undefined) {
   selectedCommandSpec = commandSpec && typeof commandSpec === 'object' ? commandSpec : null;
   selectedCompatibility = compatibility && typeof compatibility === 'object'
     ? compatibility : null;
+  if (!selectedCommandSpec) {
+    commandSpecSource = null;
+    contextValidationDirty = false;
+  } else if (source !== undefined) {
+    commandSpecSource = source;
+  }
   renderCommandCompatibility();
 }
 
 function invalidateCommandCompatibility() {
   selectedCompatibility = null;
   renderCommandCompatibility();
+}
+
+function cancelPendingCommandParse() {
+  commandParseSeq += 1;
+  clearTimeout(commandParseTimer);
+  commandParseTimer = null;
+  commandParseMode = null;
+}
+
+function resetCommandParse() {
+  cancelPendingCommandParse();
+  commandSpecDirty = false;
+  contextValidationDirty = false;
+}
+
+function isElevatedTaskMode() {
+  return modalKind === 'task' && fElevated.checked && !externalResourceMode();
+}
+
+function hasTrustedElevatedTaskSource() {
+  return commandSpecSource === 'picker'
+    || (commandSpecSource === 'stored' && !!(editingAppOriginal && editingAppOriginal.elevated));
+}
+
+function shouldParseTextCommand() {
+  return modalKind !== 'program'
+    && !externalResourceMode()
+    && !isElevatedTaskMode()
+    && !!fCmd.value.trim();
+}
+
+function canPreflightCommandSpec() {
+  return modalKind !== 'program'
+    && !externalResourceMode()
+    && !commandSpecDirty
+    && !!selectedCommandSpec
+    && selectedCommandSpec.mode !== 'legacy-posix';
+}
+
+async function parseCurrentCommand({ silent = true, mode = 'text' } = {}) {
+  clearTimeout(commandParseTimer);
+  commandParseTimer = null;
+  commandParseMode = null;
+  const isContextMode = mode === 'context';
+  if (isContextMode) {
+    if (!canPreflightCommandSpec()) return null;
+    if (isElevatedTaskMode() && commandSpecSource === 'parsed') return null;
+  } else if (!shouldParseTextCommand()) {
+    return null;
+  }
+  const seq = ++commandParseSeq;
+  const command = fCmd.value.trim();
+  const cwd = fCwd.value.trim() || null;
+  const kind = modalKind;
+  const elevated = modalKind === 'task' && fElevated.checked && !externalResourceMode();
+  const requestSpec = isContextMode ? selectedCommandSpec : null;
+  const payload = isContextMode
+    ? { commandSpec: requestSpec, cwd, kind, elevated }
+    : { command, cwd, kind, elevated };
+  try {
+    const result = await postReadonly('/api/command/parse', payload);
+    if (seq !== commandParseSeq || !appModalMask.classList.contains('open')
+        || fCmd.value.trim() !== command || (fCwd.value.trim() || null) !== cwd
+        || modalKind !== kind
+        || (modalKind === 'task' && fElevated.checked && !externalResourceMode()) !== elevated) {
+      return null;
+    }
+    if (isContextMode && (commandSpecDirty || selectedCommandSpec !== requestSpec)) {
+      return null;
+    }
+    if (!result || result.ok === false) {
+      if (!silent) toast((result && result.error) || '命令解析失败');
+      return null;
+    }
+    if (isContextMode) {
+      const compatibility = result.platformCompatibility
+        && typeof result.platformCompatibility === 'object'
+        ? result.platformCompatibility : null;
+      if (!compatibility) {
+        if (!silent) toast('命令兼容性预检结果无效');
+        return null;
+      }
+      selectedCompatibility = compatibility;
+      renderCommandCompatibility();
+      contextValidationDirty = false;
+    } else {
+      setStructuredCommand(result.commandSpec, result.platformCompatibility, 'parsed');
+      commandSpecDirty = false;
+      contextValidationDirty = false;
+    }
+    refreshEditSaveMode();
+    return result;
+  } catch (error) {
+    if (!silent && seq === commandParseSeq) {
+      toast('命令解析失败：' + (error && error.message ? error.message : String(error)));
+    }
+    return null;
+  }
+}
+
+function scheduleCommandParse(delayMs = 220, mode = 'text') {
+  clearTimeout(commandParseTimer);
+  commandParseTimer = null;
+  commandParseSeq += 1;
+  commandParseMode = mode;
+  if (mode === 'context') contextValidationDirty = true;
+  commandParseTimer = setTimeout(() => {
+    commandParseTimer = null;
+    const scheduledMode = commandParseMode || mode;
+    commandParseMode = null;
+    parseCurrentCommand({ silent: true, mode: scheduledMode });
+  }, delayMs);
+}
+
+function scheduleCommandRevalidateForContextChange(delayMs = 220) {
+  if (canPreflightCommandSpec()) {
+    if (isElevatedTaskMode() && commandSpecSource === 'parsed') {
+      contextValidationDirty = false;
+      cancelPendingCommandParse();
+      return;
+    }
+    contextValidationDirty = true;
+    scheduleCommandParse(delayMs, 'context');
+  } else if (commandSpecDirty && shouldParseTextCommand()) {
+    contextValidationDirty = false;
+    scheduleCommandParse(delayMs, 'text');
+  } else {
+    contextValidationDirty = false;
+    cancelPendingCommandParse();
+  }
 }
 
 export function buildGlyphGrid() {
@@ -608,9 +753,8 @@ function modalLifecycleChanged() {
     modalKind !== (editingAppOriginal.kind || 'service') ||
     ((modalKind === 'program' || modalKind === 'task')
       && fElevated.checked !== editingAppOriginal.elevated) ||
-    ((modalKind === 'program' || (modalKind === 'task' && fElevated.checked))
-      && JSON.stringify(selectedCommandSpec) !==
-      JSON.stringify(editingAppOriginal.commandSpec)) ||
+    JSON.stringify(selectedCommandSpec) !==
+      JSON.stringify(editingAppOriginal.commandSpec) ||
     selectedScheduledTaskPath() !== (editingAppOriginal.scheduledTaskPath || null) ||
     dockerResourceKey(selectedDockerResource()) !==
       dockerResourceKey(editingAppOriginal.dockerResource);
@@ -645,10 +789,11 @@ function refreshEditSaveMode() {
   appStopEdit.hidden = externalMonitor || !running || !canStop || !lifecycle.canManage;
   appStopEdit.disabled = appSaving || !canStop || !lifecycle || !lifecycle.canManage;
   appSave.hidden = false;
-  const willAttach = !editingAppId && pendingAttach && modalKind === 'service'
+  const willAttach = !!(!editingAppId && pendingAttach && modalKind === 'service'
     && !externalResourceMode()
-    && readPortValue() === pendingAttach.port;
+    && readPortValue() === pendingAttach.port);
   setText(appSave, willAttach ? '保存并认领' : '保存');
+  setKindButtonsDisabled(appSaving);
   appSave.disabled = appSaving || needsStop || commandBlocked
     || (lifecycleUnavailable && modalLifecycleChanged())
     || (willAttach && detectingProject);
@@ -702,8 +847,48 @@ function setModalKind(kind) {
       : modalKind === 'program' ? '程序' : '服务');
   refreshEditSaveMode();
 }
+function setKindButtonsDisabled(disabled) {
+  kindRow.querySelectorAll('.kind-btn').forEach(b => {
+    b.disabled = !!disabled;
+  });
+}
+
+function handleModalKindChange(nextKind) {
+  if (appSaving) return;
+  const targetKind = ['service', 'task', 'program'].includes(nextKind) ? nextKind : 'service';
+  if (targetKind === modalKind) return;
+  cancelPendingCommandParse();
+  invalidateCommandCompatibility();
+  setModalKind(targetKind);
+  if (modalKind === 'program') {
+    resetCommandParse();
+    invalidateCommandCompatibility();
+    refreshEditSaveMode();
+    return;
+  }
+  if (externalResourceMode()) return;
+  if (commandSpecDirty && shouldParseTextCommand()) {
+    contextValidationDirty = false;
+    scheduleCommandParse(0, 'text');
+  } else if (canPreflightCommandSpec()) {
+    if (isElevatedTaskMode() && commandSpecSource === 'parsed') {
+      contextValidationDirty = false;
+      toast('管理员批处理必须使用“选择脚本”重新选择脚本');
+      return;
+    }
+    contextValidationDirty = true;
+    scheduleCommandParse(0, 'context');
+  } else if (!selectedCommandSpec && shouldParseTextCommand()) {
+    commandSpecDirty = true;
+    contextValidationDirty = false;
+    scheduleCommandParse(0, 'text');
+  } else if (isElevatedTaskMode() && fCmd.value.trim()) {
+    contextValidationDirty = false;
+    toast('管理员批处理必须使用“选择脚本”重新选择脚本');
+  }
+}
 kindRow.querySelectorAll('.kind-btn').forEach(b =>
-  b.addEventListener('click', () => setModalKind(b.dataset.kind)));
+  b.addEventListener('click', () => handleModalKindChange(b.dataset.kind)));
 
 export function openAppModal(app, presetKind, focusAction = '') {
   editingAppId = app ? app.id : null;
@@ -728,10 +913,15 @@ export function openAppModal(app, presetKind, focusAction = '') {
     lifecycle: lifecycleSnapshot(app, currentPlatform()),
   } : null;
   resetDetection();
+  resetCommandParse();
   clearPendingIcon();
   removeStoredIcon = false;
   selectedGlyph = (app && app.glyph) || null;
-  setStructuredCommand(app && app.commandSpec, app && app.platformCompatibility);
+  setStructuredCommand(
+    app && app.commandSpec,
+    app && app.platformCompatibility,
+    app && app.commandSpec ? 'stored' : null,
+  );
   fName.value = (app && app.name) || '';
   fCmd.value = (app && app.command) || '';
   fCwd.value = (app && app.cwd) || '';
@@ -749,8 +939,19 @@ export function openAppModal(app, presetKind, focusAction = '') {
   renderScheduledTaskOptions((app && app.scheduledTaskPath) || '');
   renderDockerResourceOptions((app && app.dockerResource) || null);
   [fName, fCmd, fCwd, fPort, fOpenUrl].forEach(clearFieldError);
+  cwdField.hidden = false;
   setModalKind(initialKind);
   syncScheduledTaskMode();
+  if (currentPlatform() === 'windows'
+      && !(app && app.running)
+      && initialKind !== 'program'
+      && !externalResourceMode()
+      && shouldParseTextCommand()
+      && app && app.commandSpec && app.commandSpec.mode === 'legacy-posix'
+      && fCmd.value.trim()) {
+    commandSpecDirty = true;
+    scheduleCommandParse(0, 'text');
+  }
   appearanceDetails.open = !!(app && (app.icon || app.glyph));
   syncGlyphGrid();
   renderIconPreview();
@@ -769,6 +970,7 @@ export function openAppModal(app, presetKind, focusAction = '') {
 export function closeAppModal() {
   closeLayer(appModalMask);
   resetDetection();
+  resetCommandParse();
   editingAppId = null;
   editingAppOriginal = null;
   clearPendingIcon();
@@ -786,7 +988,12 @@ function applyDetectedCandidate(candidate, option) {
   const previousAutoPort = detectedPortValue == null ? '' : String(detectedPortValue);
   const currentPort = fPort.value.trim();
   fCmd.value = candidate.command || '';
-  setStructuredCommand(candidate.commandSpec, candidate.platformCompatibility);
+  resetCommandParse();
+  setStructuredCommand(
+    candidate.commandSpec,
+    candidate.platformCompatibility,
+    candidate.commandSpec ? 'detect' : null,
+  );
   clearFieldError(fCmd);
   setModalKind(candidate.kind || 'service');
   if (candidate.port != null) {
@@ -967,47 +1174,135 @@ async function stopEditingApp() {
 }
 
 function rememberSavedApp(app, id, body) {
+  const savedSpec = app.commandSpec || body.commandSpec || null;
   editingAppId = id;
   editingAppOriginal = {
     command: body.command,
     cwd: body.cwd,
     port: body.port,
     kind: body.kind,
-    commandSpec: body.commandSpec || null,
+    commandSpec: savedSpec,
     scheduledTaskPath: body.scheduledTaskPath || null,
     dockerResource: body.dockerResource || null,
     elevated: body.elevated === true,
     running: !!app.running,
     lifecycle: lifecycleSnapshot(app, currentPlatform()),
   };
-  setStructuredCommand(app.commandSpec || body.commandSpec, app.platformCompatibility);
+  resetCommandParse();
+  setStructuredCommand(savedSpec, app.platformCompatibility, savedSpec ? 'stored' : null);
   setModalKind(body.kind);
 }
 
+function captureSaveDraftSnapshot() {
+  return {
+    editingAppId,
+    modalKind,
+    name: fName.value.trim(),
+    command: fCmd.value.trim(),
+    cwd: fCwd.value.trim() || null,
+    elevated: (modalKind === 'program' || modalKind === 'task')
+      && fElevated.checked && !externalResourceMode(),
+    portRaw: fPort.value,
+    openUrlRaw: fOpenUrl.value,
+    scheduledTaskPath: selectedScheduledTaskPath(),
+    dockerKey: dockerResourceKey(selectedDockerResource()),
+  };
+}
+
+function sameSaveDraftSnapshot(a, b) {
+  return a.editingAppId === b.editingAppId
+    && a.modalKind === b.modalKind
+    && a.name === b.name
+    && a.command === b.command
+    && a.cwd === b.cwd
+    && a.elevated === b.elevated
+    && a.portRaw === b.portRaw
+    && a.openUrlRaw === b.openUrlRaw
+    && a.scheduledTaskPath === b.scheduledTaskPath
+    && a.dockerKey === b.dockerKey;
+}
+
+function validateProgramCommandSpec() {
+  if (!selectedCommandSpec || selectedCommandSpec.mode !== 'direct'
+      || !String(selectedCommandSpec.executable || '').toLowerCase().endsWith('.exe')) {
+    fieldError(fCmd, '请选择一个 EXE 程序');
+    return false;
+  }
+  selectedCommandSpec = {
+    ...selectedCommandSpec,
+    args: fProgramArgs.value.split(/\r?\n/).filter(value => value !== ''),
+  };
+  return true;
+}
+
+function validateElevatedTaskCommandSpec() {
+  const mode = selectedCommandSpec && selectedCommandSpec.mode;
+  if (!selectedCommandSpec || commandSpecDirty || commandSpecSource === 'parsed'
+      || !hasTrustedElevatedTaskSource()
+      || selectedCommandSpec.needsReview
+      || !['direct', 'cmd', 'powershell'].includes(mode)
+      || selectedCommandSpec.text != null) {
+    fieldError(fCmd, '管理员批处理必须使用“选择脚本”生成的结构化命令');
+    return false;
+  }
+  return true;
+}
+
 async function saveApp() {
+  if (appSaving) return;
+  const initialName = fName.value.trim();
+  const initialCommand = fCmd.value.trim();
+  if (!initialName) return fieldError(fName, '请填写名称');
+  if (!initialCommand) return fieldError(
+    fCmd, modalKind === 'task' ? '请填写执行命令' : '请填写启动命令');
+  if (modalKind === 'program' && !validateProgramCommandSpec()) return;
+  const isEditingRunningUnchanged = !!(
+    editingAppOriginal && editingAppOriginal.running && !commandSpecDirty
+  );
+  const needsTextParse = shouldParseTextCommand() && (
+    commandSpecDirty
+    || (!selectedCommandSpec && !isEditingRunningUnchanged)
+    || (currentPlatform() === 'windows'
+      && !(editingAppOriginal && editingAppOriginal.running)
+      && selectedCommandSpec && selectedCommandSpec.mode === 'legacy-posix')
+  );
+  const needsContextValidation = !needsTextParse
+    && !externalResourceMode()
+    && modalKind !== 'program'
+    && !!selectedCommandSpec
+    && (contextValidationDirty
+      || (commandParseTimer !== null && commandParseMode === 'context'));
+  if (needsTextParse || needsContextValidation) {
+    const draftBeforeParse = captureSaveDraftSnapshot();
+    let parsed = null;
+    appSaving = true;
+    setKindButtonsDisabled(true);
+    refreshEditSaveMode();
+    try {
+      parsed = await parseCurrentCommand({
+        silent: false,
+        mode: needsTextParse ? 'text' : 'context',
+      });
+    } finally {
+      appSaving = false;
+      setKindButtonsDisabled(false);
+      refreshEditSaveMode();
+    }
+    if (!parsed || !appModalMask.classList.contains('open')
+        || !sameSaveDraftSnapshot(draftBeforeParse, captureSaveDraftSnapshot())) {
+      return;
+    }
+  }
   const name = fName.value.trim();
   const command = fCmd.value.trim();
   if (!name) return fieldError(fName, '请填写名称');
   if (!command) return fieldError(
     fCmd, modalKind === 'task' ? '请填写执行命令' : '请填写启动命令');
-  if (modalKind === 'program') {
-    if (!selectedCommandSpec || selectedCommandSpec.mode !== 'direct'
-        || !String(selectedCommandSpec.executable || '').toLowerCase().endsWith('.exe')) {
-      return fieldError(fCmd, '请选择一个 EXE 程序');
-    }
-    selectedCommandSpec = {
-      ...selectedCommandSpec,
-      args: fProgramArgs.value.split(/\r?\n/).filter(value => value !== ''),
-    };
+  if (modalKind === 'program' && !validateProgramCommandSpec()) return;
+  if (compatibilityStatus(selectedCompatibility) === 'blocked') {
+    return fieldError(fCmd, commandCompatibility.textContent || '当前命令或路径不可用，请先修正');
   }
-  if (modalKind === 'task' && fElevated.checked) {
-    const mode = selectedCommandSpec && selectedCommandSpec.mode;
-    if (!selectedCommandSpec || selectedCommandSpec.needsReview
-        || !['direct', 'cmd', 'powershell'].includes(mode)
-        || selectedCommandSpec.text != null) {
-      return fieldError(fCmd, '管理员批处理必须使用“选择脚本”生成的结构化命令');
-    }
-  }
+  if (isElevatedTaskMode() && !validateElevatedTaskCommandSpec()) return;
   const port = modalKind !== 'service' || externalResourceMode() ? null : readPortValue();
   if (Number.isNaN(port)) return fieldError(fPort, '端口必须是 1–65535 之间的整数');
   const openUrl = normalizeOpenUrl(fOpenUrl.value);
@@ -1159,7 +1454,8 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
         return;
       }
       fCmd.value = modalKind === 'program' ? r.path : r.command;
-      setStructuredCommand(r.commandSpec, r.platformCompatibility);
+      resetCommandParse();
+      setStructuredCommand(r.commandSpec, r.platformCompatibility, 'picker');
       if (r.dir && !fCwd.value.trim()) fCwd.value = r.dir;
       if (!fName.value.trim()) {
         if (r.stem) fName.value = r.stem;
@@ -1184,6 +1480,7 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
       if (r && !r.canceled && r.path) {
         fCwd.value = r.path;
         invalidateCommandCompatibility();
+        scheduleCommandRevalidateForContextChange(220);
         if (!fName.value.trim() && r.stem) fName.value = r.stem;
         fCwd.classList.remove('invalid');
         refreshEditSaveMode();
@@ -1196,6 +1493,7 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
   btnDetectProject.addEventListener('click', detectProject);
   fCwd.addEventListener('input', () => {
     invalidateCommandCompatibility();
+    scheduleCommandRevalidateForContextChange(220);
     resetDetection(true);
   });
   [fName, fCwd, fPort, fOpenUrl].forEach(input =>
@@ -1205,8 +1503,15 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
     }));
   fCmd.addEventListener('input', () => {
     clearFieldError(fCmd);
+    commandSpecSource = null;
+    commandSpecDirty = true;
     setStructuredCommand(null, null);
     refreshEditSaveMode();
+    if (shouldParseTextCommand()) {
+      scheduleCommandParse(220, 'text');
+    } else {
+      cancelPendingCommandParse();
+    }
   });
   fProgramArgs.addEventListener('input', () => {
     if (selectedCommandSpec && selectedCommandSpec.mode === 'direct') {
@@ -1217,7 +1522,32 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
     }
     refreshEditSaveMode();
   });
-  fElevated.addEventListener('change', () => setModalKind(modalKind));
+  fElevated.addEventListener('change', () => {
+    cancelPendingCommandParse();
+    invalidateCommandCompatibility();
+    setModalKind(modalKind);
+    refreshEditSaveMode();
+    if (modalKind !== 'task' || externalResourceMode()) return;
+    if (canPreflightCommandSpec()) {
+      if (isElevatedTaskMode() && commandSpecSource === 'parsed') {
+        contextValidationDirty = false;
+        toast('管理员批处理必须使用“选择脚本”重新选择脚本');
+        return;
+      }
+      contextValidationDirty = true;
+      scheduleCommandParse(0, 'context');
+    } else if (commandSpecDirty && shouldParseTextCommand()) {
+      contextValidationDirty = false;
+      scheduleCommandParse(0, 'text');
+    } else if (!selectedCommandSpec && shouldParseTextCommand()) {
+      commandSpecDirty = true;
+      contextValidationDirty = false;
+      scheduleCommandParse(0, 'text');
+    } else if (isElevatedTaskMode() && fCmd.value.trim()) {
+      contextValidationDirty = false;
+      toast('管理员批处理必须使用“选择脚本”重新选择脚本');
+    }
+  });
 
   /* 图标：上传 / 粘贴 / 清除 */
   btnPickIcon.addEventListener('click', () => iconFile.click());

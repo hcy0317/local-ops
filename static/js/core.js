@@ -164,7 +164,7 @@ export function currentMutationEpoch() { return mutationEpoch; }
    使在途轮询的旧快照作废，避免图标延迟一帧才出现。 */
 export function bumpMutationEpoch() { mutationEpoch += 1; }
 
-async function req(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
+async function req(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS, { readonly = false } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const opt = { method, signal: controller.signal };
@@ -174,7 +174,7 @@ async function req(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
   }
   try {
     const r = await fetch(path, opt);
-    if (r.status === 204) { mutationEpoch += 1; return { ok: true }; }
+    if (r.status === 204) { if (!readonly) mutationEpoch += 1; return { ok: true }; }
     const type = r.headers.get('content-type') || '';
     const fallbackError = r.status === 401 || r.status === 403
       ? '访问被拒绝，请从总控台页面重试'
@@ -185,7 +185,7 @@ async function req(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
     if (!r.ok && (!data || data.ok !== false)) {
       return { ok: false, error: (data && data.error) || fallbackError };
     }
-    mutationEpoch += 1;
+    if (!readonly) mutationEpoch += 1;
     return data;
   } catch (e) {
     if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
@@ -195,6 +195,8 @@ async function req(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
   }
 }
 export const post = (p, b = {}, timeoutMs) => req('POST', p, b, timeoutMs);
+export const postReadonly = (p, b = {}, timeoutMs) =>
+  req('POST', p, b, timeoutMs, { readonly: true });
 export const put = (p, b) => req('PUT', p, b);
 export const del = (p, b) => req('DELETE', p, b);
 

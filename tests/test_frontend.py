@@ -1,6 +1,9 @@
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import unittest
 
 
@@ -952,6 +955,852 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
         self.assertIn("openBrokerPassword('install')", widgets)
         self.assertIn("openBrokerPassword(mode", overlays)
         self.assertIn("mode === 'install'", overlays)
+
+    def test_command_editing_parses_structured_spec_live_and_before_save(self):
+        core = (ROOT / "static/js/core.js").read_text(encoding="utf-8")
+        overlays = (ROOT / "static/js/overlays.js").read_text(encoding="utf-8")
+
+        for snippet in (
+            "async function req(method, path, body, timeoutMs = REQUEST_TIMEOUT_MS, { readonly = false } = {})",
+            "if (!readonly) mutationEpoch += 1;",
+            "export const postReadonly = (p, b = {}, timeoutMs) =>",
+        ):
+            self.assertIn(snippet, core)
+
+        for snippet in (
+            "postReadonly",
+            "let commandSpecSource = null;",
+            "let commandParseSeq = 0;",
+            "let commandParseTimer = null;",
+            "let commandSpecDirty = false;",
+            "let contextValidationDirty = false;",
+            "function cancelPendingCommandParse()",
+            "function resetCommandParse()",
+            "function isElevatedTaskMode()",
+            "function hasTrustedElevatedTaskSource()",
+            "function shouldParseTextCommand()",
+            "function canPreflightCommandSpec()",
+            "async function parseCurrentCommand({ silent = true, mode = 'text' } = {})",
+            "function scheduleCommandParse(delayMs = 220, mode = 'text')",
+            "postReadonly('/api/command/parse', payload)",
+            "commandSpec: requestSpec, cwd, kind, elevated",
+            "if (seq !== commandParseSeq || !appModalMask.classList.contains('open')",
+            "setStructuredCommand(result.commandSpec, result.platformCompatibility, 'parsed');",
+            "if (selectedCommandSpec) body.commandSpec = selectedCommandSpec;",
+            "function handleModalKindChange(nextKind)",
+            "function captureSaveDraftSnapshot()",
+            "function sameSaveDraftSnapshot(a, b)",
+        ):
+            self.assertIn(snippet, overlays)
+
+        parse_fn = re.search(
+            r"async function parseCurrentCommand\([^)]*\) \{(?P<body>.*?)\n\}",
+            overlays,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(parse_fn)
+        parse_body = parse_fn.group("body")
+        self.assertNotIn("fCmd.value =", parse_body)
+        self.assertIn("(fCwd.value.trim() || null) !== cwd", parse_body)
+        self.assertIn("modalKind !== kind", parse_body)
+        self.assertIn("(modalKind === 'task' && fElevated.checked && !externalResourceMode()) !== elevated", parse_body)
+
+        # modalLifecycleChanged 对所有类型同步对比 commandSpec
+        lifecycle_fn = re.search(
+            r"function modalLifecycleChanged\(\) \{(?P<body>.*?)\n\}",
+            overlays,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(lifecycle_fn)
+        lifecycle_body = lifecycle_fn.group("body")
+        self.assertIn("JSON.stringify(selectedCommandSpec) !==", lifecycle_body)
+        self.assertNotIn(
+            "((modalKind === 'program' || (modalKind === 'task' && fElevated.checked))\n      && JSON.stringify(selectedCommandSpec)",
+            lifecycle_body,
+        )
+
+        # fCmd 输入清空来源并触发文本解析；fCwd 与 fElevated 走上下文重预检而非覆盖 commandSpec
+        self.assertIn(
+            "fCmd.addEventListener('input', () => {\n"
+            "    clearFieldError(fCmd);\n"
+            "    commandSpecSource = null;\n"
+            "    commandSpecDirty = true;\n"
+            "    setStructuredCommand(null, null);\n"
+            "    refreshEditSaveMode();\n"
+            "    if (shouldParseTextCommand()) {\n"
+            "      scheduleCommandParse(220, 'text');",
+            overlays,
+        )
+        self.assertIn(
+            "fCwd.addEventListener('input', () => {\n"
+            "    invalidateCommandCompatibility();\n"
+            "    scheduleCommandRevalidateForContextChange(220);",
+            overlays,
+        )
+        self.assertIn(
+            "fCwd.value = r.path;\n"
+            "        invalidateCommandCompatibility();\n"
+            "        scheduleCommandRevalidateForContextChange(220);",
+            overlays,
+        )
+        self.assertIn(
+            "fElevated.addEventListener('change', () => {\n"
+            "    cancelPendingCommandParse();\n"
+            "    invalidateCommandCompatibility();\n"
+            "    setModalKind(modalKind);\n"
+            "    refreshEditSaveMode();",
+            overlays,
+        )
+
+        # Windows 下仅停服 legacy-posix 卡片自动复检，不触碰运行中服务
+        open_fn = re.search(
+            r"export function openAppModal\([^)]*\) \{(?P<body>.*?)\n\}",
+            overlays,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(open_fn)
+        open_body = open_fn.group("body")
+        self.assertIn("app.commandSpec.mode === 'legacy-posix'", open_body)
+        self.assertIn("!(app && app.running)", open_body)
+        self.assertIn("currentPlatform() === 'windows'", open_body)
+        self.assertIn("scheduleCommandParse(0, 'text');", open_body)
+
+        # saveApp 快照保护、管理员来源校验及停服 legacy-posix 兜底解析
+        save_fn = re.search(
+            r"async function saveApp\(\) \{(?P<body>.*?)\n\}",
+            overlays,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(save_fn)
+        save_body = save_fn.group("body")
+        parse_idx = save_body.index("await parseCurrentCommand(")
+        blocked_idx = save_body.index("if (compatibilityStatus(selectedCompatibility) === 'blocked')")
+        elevated_idx = save_body.index("if (isElevatedTaskMode() && !validateElevatedTaskCommandSpec())")
+        self.assertLess(parse_idx, blocked_idx)
+        self.assertLess(blocked_idx, elevated_idx)
+        self.assertIn("!(editingAppOriginal && editingAppOriginal.running)", save_body)
+        self.assertIn("captureSaveDraftSnapshot()", save_body)
+        self.assertIn("sameSaveDraftSnapshot(draftBeforeParse, captureSaveDraftSnapshot())", save_body)
+        self.assertIn("setKindButtonsDisabled(true);", save_body)
+        self.assertIn("const needsContextValidation = !needsTextParse", save_body)
+        self.assertIn("contextValidationDirty", save_body)
+        self.assertIn(
+            "fieldError(fCmd, commandCompatibility.textContent || '当前命令或路径不可用，请先修正')",
+            save_body,
+        )
+
+    def test_command_editing_runtime_behavior_in_node(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node runtime is required for frontend behavioral tests")
+        core_url = (ROOT / "static/js/core.js").as_uri()
+        overlays_url = (ROOT / "static/js/overlays.js").as_uri()
+
+        script = r"""
+import assert from "node:assert/strict";
+
+class StubClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cls) { cls.filter(Boolean).forEach(c => this.set.add(c)); }
+  remove(...cls) { cls.forEach(c => this.set.delete(c)); }
+  toggle(c, force) {
+    const next = force === undefined ? !this.set.has(c) : !!force;
+    if (next) this.set.add(c); else this.set.delete(c);
+    return next;
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+class StubElement {
+  constructor(tag = "div", id = "", className = "") {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.className = className;
+    this.classList = new StubClassList(this);
+    if (className) className.split(/\s+/).forEach(c => this.classList.add(c));
+    this.children = [];
+    this.listeners = new Map();
+    this.attributes = new Map();
+    this.dataset = {};
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.readOnly = false;
+    this.hidden = false;
+    this.open = false;
+    this.inert = false;
+    this.textContent = "";
+    this.innerHTML = "";
+    this.title = "";
+    this.placeholder = "";
+    this.files = [];
+    this.isConnected = true;
+    this.scrollHeight = 0;
+    this.scrollTop = 0;
+    this.clientHeight = 0;
+  }
+  get firstChild() { return this.children[0] || null; }
+  appendChild(child) { this.children.push(child); return child; }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) this.children.splice(idx, 1);
+    return child;
+  }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  append(...nodes) { this.children.push(...nodes); }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  removeAttribute(k) { this.attributes.delete(k); }
+  focus() { globalThis.document.activeElement = this; }
+  click() { if (!this.disabled) this.dispatch("click"); }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this.listeners.get(type);
+    if (!arr) return;
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  }
+  dispatch(type, extra = {}) {
+    const event = { type, target: this, preventDefault() {}, ...extra };
+    for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
+  }
+  querySelectorAll(sel) {
+    const results = [];
+    const match = node => {
+      if (!(node instanceof StubElement)) return false;
+      if (sel.startsWith(".")) return node.classList.contains(sel.slice(1));
+      if (sel.startsWith("#")) return node.id === sel.slice(1);
+      return node.tagName.toLowerCase() === sel.toLowerCase();
+    };
+    const walk = node => {
+      for (const child of node.children) {
+        if (match(child)) results.push(child);
+        if (child instanceof StubElement) walk(child);
+      }
+    };
+    walk(this);
+    return results;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const elementsById = new Map();
+function makeEl(id, tag = "div", cls = "") {
+  const node = new StubElement(tag, id, cls);
+  elementsById.set(id, node);
+  return node;
+}
+
+const ids = [
+  "toast", "appModalMask", "appModal", "appModalTitle",
+  "fName", "fCmd", "fCwd", "fPort", "kindRow", "portField", "fCmdLabel",
+  "fOpenUrl", "scheduledTaskField", "fScheduledTaskPath", "btnRefreshScheduledTasks",
+  "dockerResourceField", "fDockerResource", "btnRefreshDockerResources",
+  "cwdField", "programArgsField", "fProgramArgs", "elevatedField", "fElevated",
+  "btnPickScript", "btnPickCwd", "btnDetectProject", "detectPanel", "detectSummary",
+  "detectFiles", "detectList", "iconFile", "btnPickIcon", "btnRemoveIcon",
+  "glyphGrid", "iconPreview", "iconPreviewImg", "iconPreviewGlyph", "iconPreviewTxt",
+  "appearanceDetails", "appearanceChevron", "appCancel", "appSave",
+  "appStopEdit", "editRunningNotice", "commandCompatibility",
+  "confirmMask", "confirmTitle", "confirmBody", "forceRow", "forceCheck",
+  "confirmCancel", "confirmOk", "drawerMask", "logDrawer", "drawerTitle",
+  "drawerClose", "logBody", "logPre", "logSourceStatus", "logSourceText",
+  "logTaskHistoryEnable", "brokerPasswordMask", "brokerPasswordTitle",
+  "brokerPasswordNote", "brokerPassword", "brokerPasswordConfirmField",
+  "brokerPasswordConfirm", "brokerPasswordCancel", "brokerPasswordSubmit",
+];
+for (const id of ids) makeEl(id);
+
+const kindRow = elementsById.get("kindRow");
+const kindButtons = {};
+for (const k of ["service", "task", "program"]) {
+  const btn = new StubElement("button", "", "kind-btn");
+  btn.dataset.kind = k;
+  kindRow.appendChild(btn);
+  kindButtons[k] = btn;
+}
+
+const shellEl = new StubElement("div", "", "shell");
+const docListeners = new Map();
+const store = new Map();
+globalThis.localStorage = {
+  getItem: k => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: k => store.delete(k),
+};
+globalThis.window = {
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  location: { hash: "", pathname: "/", search: "", href: "http://127.0.0.1/" },
+  LUCIDE: {},
+  __commitMutation: () => {},
+  __poll: async () => true,
+  __streamLive: () => false,
+};
+globalThis.location = globalThis.window.location;
+globalThis.document = {
+  documentElement: { dataset: {} },
+  activeElement: null,
+  hidden: false,
+  querySelector(sel) {
+    if (sel === ".shell") return shellEl;
+    if (sel.startsWith("#")) return elementsById.get(sel.slice(1)) || null;
+    return null;
+  },
+  createElement(tag) { return new StubElement(tag); },
+  createTextNode(txt) { return { textContent: String(txt) }; },
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+};
+globalThis.requestAnimationFrame = cb => setTimeout(cb, 0);
+
+let fetchHandler = async () => ({ status: 200, ok: true, headers: new Headers({ "content-type": "application/json" }), json: async () => ({ ok: true }) });
+globalThis.fetch = async (url, opt = {}) => {
+  const parsedBody = opt.body ? JSON.parse(opt.body) : null;
+  return fetchHandler(url, opt.method || "GET", parsedBody);
+};
+function jsonResp(obj, status = 200) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers: new Headers({ "content-type": "application/json" }),
+    json: async () => obj,
+    text: async () => JSON.stringify(obj),
+  };
+}
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const core = await import(__CORE_URL__);
+const overlays = await import(__OVERLAYS_URL__);
+
+core.state.data = {
+  platform: "windows",
+  capabilities: {
+    launch_managed: true,
+    stop_managed: true,
+    force_stop_managed: true,
+    attach_external: false,
+    monitor_scheduled_tasks: false,
+    monitor_docker: false,
+  },
+  apps: [],
+  elevationBroker: { sessionAuthorized: true },
+};
+
+const btnAddService = new StubElement("button");
+const btnAddTask = new StubElement("button");
+const btnAddProgram = new StubElement("button");
+overlays.initAppModal({ onAddService: btnAddService, onAddTask: btnAddTask, onAddProgram: btnAddProgram });
+
+const fName = elementsById.get("fName");
+const fCmd = elementsById.get("fCmd");
+const fCwd = elementsById.get("fCwd");
+const fElevated = elementsById.get("fElevated");
+const appSave = elementsById.get("appSave");
+const btnPickScript = elementsById.get("btnPickScript");
+const commandCompatibility = elementsById.get("commandCompatibility");
+const toastEl = elementsById.get("toast");
+
+// Scenario 1: 编辑 fCmd 触发文本模式 /api/command/parse，不递增 mutationEpoch，保存携带结构化 commandSpec
+{
+  const calls = [];
+  const expectedSpec = { mode: "direct", executable: "python", args: ["app.py"], needsReview: false };
+  fetchHandler = async (url, method, body) => {
+    calls.push({ url, method, body });
+    if (url === "/api/command/parse") {
+      return jsonResp({ ok: true, command: "python app.py", commandSpec: expectedSpec, platformCompatibility: { status: "ready", reasons: [] } });
+    }
+    if (url === "/api/apps" && method === "POST") {
+      return jsonResp({ ok: true, id: "app1", ...body, running: false });
+    }
+    throw new Error("Unexpected fetch: " + method + " " + url);
+  };
+  const epochBefore = core.currentMutationEpoch();
+  overlays.openAppModal(null, "service");
+  fName.value = "API";
+  fCmd.value = "python app.py";
+  fCmd.dispatch("input");
+  await sleep(270);
+  const parseCalls = calls.filter(c => c.url === "/api/command/parse");
+  assert.equal(parseCalls.length, 1);
+  assert.equal(parseCalls[0].body.command, "python app.py");
+  assert.equal("commandSpec" in parseCalls[0].body, false);
+  assert.equal(core.currentMutationEpoch(), epochBefore, "readonly parse must not bump mutationEpoch");
+  appSave.click();
+  await sleep(30);
+  const saveCalls = calls.filter(c => c.url === "/api/apps");
+  assert.equal(saveCalls.length, 1);
+  assert.deepEqual(saveCalls[0].body.commandSpec, expectedSpec);
+  assert.equal(core.currentMutationEpoch(), epochBefore + 1, "save POST must bump mutationEpoch");
+}
+
+// Scenario 2: 仅改 fCwd 发送 { commandSpec } 上下文重预检且不覆盖原 selectedCommandSpec（无反斜杠倍增）
+{
+  const calls = [];
+  const originalSpec = {
+    mode: "direct",
+    executable: "C:\\Tools\\node.exe",
+    args: ["C:\\Work\\app\\index.js", "--flag=a\\b"],
+    needsReview: false,
+  };
+  const mutatedServerSpec = {
+    mode: "direct",
+    executable: "C:\\\\Tools\\\\node.exe",
+    args: ["CORRUPTED"],
+    needsReview: false,
+  };
+  fetchHandler = async (url, method, body) => {
+    calls.push({ url, method, body });
+    if (url === "/api/command/parse") {
+      return jsonResp({ ok: true, commandSpec: mutatedServerSpec, platformCompatibility: { status: "ready", reasons: [] } });
+    }
+    if (url === "/api/apps/app2" && method === "PUT") {
+      return jsonResp({ ok: true, id: "app2", ...body, running: false });
+    }
+    throw new Error("Unexpected fetch: " + method + " " + url);
+  };
+  overlays.openAppModal({
+    id: "app2",
+    name: "Node App",
+    kind: "service",
+    command: "\"C:\\Tools\\node.exe\" \"C:\\Work\\app\\index.js\" \"--flag=a\\b\"",
+    cwd: "C:\\Work\\app",
+    commandSpec: originalSpec,
+    platformCompatibility: { status: "ready", reasons: [] },
+    running: false,
+    elevated: false,
+    lifecycleStatus: "stopped",
+    controlAvailable: true,
+  });
+  fCwd.value = "C:\\Work\\app2";
+  fCwd.dispatch("input");
+  await sleep(270);
+  const parseCalls = calls.filter(c => c.url === "/api/command/parse");
+  assert.equal(parseCalls.length, 1);
+  assert.equal("command" in parseCalls[0].body, false, "context preflight must not send command text");
+  assert.deepEqual(parseCalls[0].body.commandSpec, originalSpec);
+  assert.equal(parseCalls[0].body.cwd, "C:\\Work\\app2");
+  appSave.click();
+  await sleep(30);
+  const putCalls = calls.filter(c => c.url === "/api/apps/app2");
+  assert.equal(putCalls.length, 1);
+  assert.deepEqual(putCalls[0].body.commandSpec, originalSpec, "original commandSpec must stay untouched without backslash doubling");
+}
+
+// Scenario 3: 手填任务后勾选管理员不自动生成 reviewed spec，保存被拦截提示重新选择脚本
+{
+  const calls = [];
+  fetchHandler = async (url, method, body) => {
+    calls.push({ url, method, body });
+    if (url === "/api/command/parse") {
+      return jsonResp({
+        ok: true,
+        commandSpec: { mode: "powershell", script: "C:\\scripts\\a.ps1", args: [], needsReview: false },
+        platformCompatibility: { status: "ready", reasons: [] },
+      });
+    }
+    throw new Error("Unexpected fetch: " + method + " " + url);
+  };
+  // Subcase 3a: 手填文本并完成文本解析(source=parsed)后勾选管理员
+  overlays.openAppModal(null, "task");
+  fName.value = "Admin Job";
+  fCmd.value = "powershell -File C:\\scripts\\a.ps1";
+  fCmd.dispatch("input");
+  await sleep(270);
+  assert.equal(calls.length, 1);
+  fElevated.checked = true;
+  fElevated.dispatch("change");
+  await sleep(60);
+  assert.equal(calls.length, 1, "checking elevated on parsed task must not call /api/command/parse");
+  assert.match(toastEl.textContent, /选择脚本/);
+  appSave.click();
+  await sleep(30);
+  assert.equal(calls.length, 1, "saveApp must intercept elevated task from parsed source");
+  assert.match(toastEl.textContent, /选择脚本/);
+  assert.equal(fCmd.classList.contains("invalid"), true);
+  overlays.closeAppModal();
+
+  // Subcase 3b: 手填文本尚未防抖完成即勾选管理员，不发任何解析请求且保存被拦截
+  calls.length = 0;
+  overlays.openAppModal(null, "task");
+  fName.value = "Admin Job 2";
+  fCmd.value = "cmd /c backup.bat";
+  fCmd.dispatch("input");
+  fElevated.checked = true;
+  fElevated.dispatch("change");
+  await sleep(270);
+  assert.equal(calls.length, 0, "checking elevated before debounce must cancel text parse");
+  appSave.click();
+  await sleep(30);
+  assert.equal(calls.length, 0, "saveApp must not auto-parse manual text for elevated task");
+  assert.match(toastEl.textContent, /选择脚本/);
+  overlays.closeAppModal();
+}
+
+// Scenario 4: 管理员 task 触发 blocked 后切回 service 立即解除 blocked 且丢弃延迟到达的旧响应
+{
+  const calls = [];
+  const pickedSpec = { mode: "cmd", script: "C:\\scripts\\run.bat", args: [], needsReview: false };
+  let delayedTaskPreflight = null;
+  let servicePreflightSeen = deferred();
+  fetchHandler = async (url, method, body) => {
+    calls.push({ url, method, body });
+    if (url === "/api/pick") {
+      return jsonResp({
+        ok: true,
+        path: "C:\\scripts\\run.bat",
+        command: "cmd /c C:\\scripts\\run.bat",
+        dir: "C:\\scripts",
+        stem: "run",
+        commandSpec: pickedSpec,
+        platformCompatibility: { status: "ready", reasons: [] },
+      });
+    }
+    if (url === "/api/command/parse") {
+      if (body.kind === "task" && body.elevated === true) {
+        if (!delayedTaskPreflight) {
+          return jsonResp({
+            ok: true,
+            commandSpec: pickedSpec,
+            platformCompatibility: { status: "blocked", reasons: [{ code: "ELEVATED_TASK_COMMAND_INVALID", message: "管理员脚本不可用" }] },
+          });
+        }
+        return delayedTaskPreflight.promise;
+      }
+      if (body.kind === "service" && body.elevated === false) {
+        servicePreflightSeen.resolve(body);
+        return jsonResp({
+          ok: true,
+          commandSpec: pickedSpec,
+          platformCompatibility: { status: "ready", reasons: [] },
+        });
+      }
+    }
+    throw new Error("Unexpected fetch: " + method + " " + url);
+  };
+  overlays.openAppModal(null, "task");
+  btnPickScript.click();
+  await sleep(30);
+  fElevated.checked = true;
+  fElevated.dispatch("change");
+  await sleep(40);
+  assert.equal(appSave.disabled, true, "blocked elevated task must disable save");
+  assert.equal(commandCompatibility.classList.contains("blocked"), true);
+
+  // 发起一个延迟返回 blocked 的在途 task+elevated 请求，然后立即切回 service
+  delayedTaskPreflight = deferred();
+  fCwd.value = "C:\\scripts\\sub";
+  fCwd.dispatch("input");
+  await sleep(260);
+  kindButtons.service.click();
+  assert.equal(appSave.disabled, false, "switching back to service must immediately clear blocked");
+  assert.equal(commandCompatibility.classList.contains("blocked"), false);
+  assert.equal(commandCompatibility.hidden, true);
+
+  const serviceBody = await servicePreflightSeen.promise;
+  assert.deepEqual(serviceBody.commandSpec, pickedSpec);
+  assert.equal(serviceBody.kind, "service");
+  assert.equal(serviceBody.elevated, false);
+  await sleep(30);
+
+  // 旧的 task+elevated blocked 响应延迟到达，必须被丢弃
+  delayedTaskPreflight.resolve(jsonResp({
+    ok: true,
+    commandSpec: pickedSpec,
+    platformCompatibility: { status: "blocked", reasons: [{ code: "STALE", message: "旧响应" }] },
+  }));
+  await sleep(30);
+  assert.equal(appSave.disabled, false, "stale blocked response must be discarded");
+  assert.equal(commandCompatibility.classList.contains("blocked"), false);
+  overlays.closeAppModal();
+}
+
+// Scenario 5: Windows 运行中 legacy-posix 卡仅改名不自动解析也不覆盖 commandSpec
+{
+  const calls = [];
+  const legacySpec = { mode: "legacy-posix", text: "npm run dev", needsReview: true };
+  fetchHandler = async (url, method, body) => {
+    calls.push({ url, method, body });
+    if (url === "/api/apps/run1" && method === "PUT") {
+      return jsonResp({ ok: true, id: "run1", ...body, running: true });
+    }
+    throw new Error("Unexpected fetch: " + method + " " + url);
+  };
+  overlays.openAppModal({
+    id: "run1",
+    name: "Old Name",
+    kind: "service",
+    command: "npm run dev",
+    cwd: "C:\\Work\\web",
+    commandSpec: legacySpec,
+    platformCompatibility: { status: "needs_review", reasons: [] },
+    running: true,
+    elevated: false,
+    lifecycleStatus: "running",
+    controlAvailable: true,
+    runtimeIdentity: { generationId: "12345678-1234-4123-8123-123456789abc" },
+  });
+  await sleep(50);
+  assert.equal(calls.length, 0, "opening running legacy-posix card must not auto-parse");
+  fName.value = "Renamed Running";
+  fName.dispatch("input");
+  assert.equal(appSave.disabled, false, "renaming running card must remain saveable without stop");
+  appSave.click();
+  await sleep(30);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/apps/run1");
+  assert.deepEqual(calls[0].body.commandSpec, legacySpec);
+}
+
+// Scenario 6: saveApp 等待解析期间禁用 kind 按钮，若草稿被改则中止保存并恢复状态
+{
+  const calls = [];
+  const pendingParse = deferred();
+  fetchHandler = async (url, method, body) => {
+    calls.push({ url, method, body });
+    if (url === "/api/command/parse") return pendingParse.promise;
+    throw new Error("Unexpected fetch: " + method + " " + url);
+  };
+  overlays.openAppModal(null, "service");
+  fName.value = "Draft A";
+  fCmd.value = "python worker.py";
+  fCmd.dispatch("input");
+  appSave.click();
+  await sleep(10);
+  assert.equal(kindButtons.task.disabled, true, "kind buttons must be disabled while awaiting save parse");
+  fName.value = "Draft B";
+  pendingParse.resolve(jsonResp({
+    ok: true,
+    commandSpec: { mode: "direct", executable: "python", args: ["worker.py"], needsReview: false },
+    platformCompatibility: { status: "ready", reasons: [] },
+  }));
+  await sleep(30);
+  assert.equal(calls.filter(c => c.url === "/api/apps").length, 0, "draft change during await must abort save");
+  assert.equal(kindButtons.task.disabled, false, "kind buttons must re-enable after aborted save");
+  assert.equal(appSave.disabled, false);
+  overlays.closeAppModal();
+}
+
+// Scenario 7: 慢响应上下文预检（防抖已触发且未返回时点保存）不得提前 PUT；ready 放行，blocked 阻止
+{
+  const spec = { mode: "direct", executable: "C:\\Tools\\node.exe", args: ["server.js"], needsReview: false };
+
+  // Subcase 7a: 慢响应最终 resolve 为 ready -> 未 resolve 前绝不 PUT，resolve 后才 PUT
+  {
+    const calls = [];
+    const parseDeferreds = [];
+    fetchHandler = async (url, method, body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/command/parse") {
+        const d = deferred();
+        parseDeferreds.push(d);
+        return d.promise;
+      }
+      if (url === "/api/apps/app7a" && method === "PUT") {
+        return jsonResp({ ok: true, id: "app7a", ...body, running: false });
+      }
+      throw new Error("Unexpected fetch: " + method + " " + url);
+    };
+    overlays.openAppModal({
+      id: "app7a",
+      name: "Slow Ready App",
+      kind: "service",
+      command: "\"C:\\Tools\\node.exe\" server.js",
+      cwd: "C:\\Work\\old",
+      commandSpec: spec,
+      platformCompatibility: { status: "ready", reasons: [] },
+      running: false,
+      elevated: false,
+      lifecycleStatus: "stopped",
+      controlAvailable: true,
+    });
+    fCwd.value = "C:\\Work\\slow-ready";
+    fCwd.dispatch("input");
+    await sleep(260);
+    assert.equal(parseDeferreds.length, 1, "debounced context preflight should already be in flight");
+    assert.equal(calls.filter(c => c.method === "PUT").length, 0);
+
+    appSave.click();
+    await sleep(20);
+    assert.equal(calls.filter(c => c.method === "PUT").length, 0, "must not PUT while context preflight is unresolved");
+    assert.equal(appSave.disabled, true, "save button must stay disabled while awaiting context preflight");
+    assert.equal(kindButtons.task.disabled, true, "kind buttons must stay disabled while awaiting context preflight");
+    assert.equal(parseDeferreds.length, 2, "saveApp must await active context validation");
+
+    // 先让被取代的旧请求返回，仍不得触发 PUT
+    parseDeferreds[0].resolve(jsonResp({
+      ok: true,
+      commandSpec: spec,
+      platformCompatibility: { status: "blocked", reasons: [{ code: "STALE", message: "旧响应" }] },
+    }));
+    await sleep(20);
+    assert.equal(calls.filter(c => c.method === "PUT").length, 0, "stale response must not release PUT");
+
+    // 当前请求 resolve 为 ready 后才发出 PUT
+    parseDeferreds[1].resolve(jsonResp({
+      ok: true,
+      commandSpec: spec,
+      platformCompatibility: { status: "ready", reasons: [] },
+    }));
+    await sleep(30);
+    const putCalls = calls.filter(c => c.url === "/api/apps/app7a" && c.method === "PUT");
+    assert.equal(putCalls.length, 1, "PUT should be sent only after context preflight resolves ready");
+    assert.equal(putCalls[0].body.cwd, "C:\\Work\\slow-ready");
+    assert.deepEqual(putCalls[0].body.commandSpec, spec);
+    assert.equal(appSave.disabled, false);
+    assert.equal(kindButtons.task.disabled, false);
+  }
+
+  // Subcase 7b: 慢响应最终 resolve 为 blocked -> 阻止 PUT 且恢复 kind 按钮
+  {
+    const calls = [];
+    const parseDeferreds = [];
+    fetchHandler = async (url, method, body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/command/parse") {
+        const d = deferred();
+        parseDeferreds.push(d);
+        return d.promise;
+      }
+      throw new Error("Unexpected fetch: " + method + " " + url);
+    };
+    overlays.openAppModal({
+      id: "app7b",
+      name: "Slow Blocked App",
+      kind: "service",
+      command: "\"C:\\Tools\\node.exe\" server.js",
+      cwd: "C:\\Work\\old",
+      commandSpec: spec,
+      platformCompatibility: { status: "ready", reasons: [] },
+      running: false,
+      elevated: false,
+      lifecycleStatus: "stopped",
+      controlAvailable: true,
+    });
+    fCwd.value = "C:\\Work\\slow-blocked";
+    fCwd.dispatch("input");
+    await sleep(260);
+    assert.equal(parseDeferreds.length, 1);
+
+    appSave.click();
+    await sleep(20);
+    assert.equal(calls.filter(c => c.method === "PUT").length, 0);
+    assert.equal(parseDeferreds.length, 2);
+
+    parseDeferreds[0].resolve(jsonResp({
+      ok: true,
+      commandSpec: spec,
+      platformCompatibility: { status: "ready", reasons: [] },
+    }));
+    parseDeferreds[1].resolve(jsonResp({
+      ok: true,
+      commandSpec: spec,
+      platformCompatibility: { status: "blocked", reasons: [{ code: "CWD_INVALID", message: "目录不可用" }] },
+    }));
+    await sleep(30);
+    assert.equal(calls.filter(c => c.method === "PUT").length, 0, "blocked context preflight must block PUT");
+    assert.equal(commandCompatibility.classList.contains("blocked"), true);
+    assert.equal(fCmd.classList.contains("invalid"), true);
+    assert.equal(appSave.disabled, true, "blocked status keeps save disabled");
+    assert.equal(kindButtons.task.disabled, false, "kind buttons must re-enable after blocked save");
+    overlays.closeAppModal();
+  }
+}
+
+// Scenario 8: 上下文预检失败（网络异常 / ok:false）后点保存会重试，仍失败则不 PUT 并正常恢复状态
+{
+  const calls = [];
+  const spec = { mode: "direct", executable: "C:\\Tools\\node.exe", args: ["server.js"], needsReview: false };
+  let parseAttempt = 0;
+  fetchHandler = async (url, method, body) => {
+    calls.push({ url, method, body });
+    if (url === "/api/command/parse") {
+      parseAttempt += 1;
+      if (parseAttempt === 1) {
+        throw new Error("network down");
+      }
+      if (parseAttempt === 2) {
+        return jsonResp({ ok: false, error: "预检服务暂不可用" }, 503);
+      }
+      return jsonResp({
+        ok: true,
+        commandSpec: spec,
+        platformCompatibility: { status: "ready", reasons: [] },
+      });
+    }
+    if (url === "/api/apps/app8" && method === "PUT") {
+      return jsonResp({ ok: true, id: "app8", ...body, running: false });
+    }
+    throw new Error("Unexpected fetch: " + method + " " + url);
+  };
+  overlays.openAppModal({
+    id: "app8",
+    name: "Failed Preflight App",
+    kind: "service",
+    command: "\"C:\\Tools\\node.exe\" server.js",
+    cwd: "C:\\Work\\old",
+    commandSpec: spec,
+    platformCompatibility: { status: "ready", reasons: [] },
+    running: false,
+    elevated: false,
+    lifecycleStatus: "stopped",
+    controlAvailable: true,
+  });
+  fCwd.value = "C:\\Work\\fail-cwd";
+  fCwd.dispatch("input");
+  await sleep(260);
+  assert.equal(parseAttempt, 1, "debounced preflight should have attempted once and failed");
+  assert.equal(calls.filter(c => c.method === "PUT").length, 0);
+
+  // 第一次点击保存：重触发上下文预检，服务端返回 ok:false -> 不发 PUT 且按钮恢复
+  appSave.click();
+  await sleep(30);
+  assert.equal(parseAttempt, 2, "saveApp must retry context preflight after earlier failure");
+  assert.equal(calls.filter(c => c.method === "PUT").length, 0, "failed preflight must prevent PUT");
+  assert.match(toastEl.textContent, /预检服务暂不可用/);
+  assert.equal(appSave.disabled, false, "save button must recover after failed preflight");
+  assert.equal(kindButtons.task.disabled, false, "kind buttons must recover after failed preflight");
+
+  // 再次点击保存：证明 appSaving 已释放且 contextValidationDirty 仍为 true -> 重检成功后才发 PUT
+  appSave.click();
+  await sleep(30);
+  assert.equal(parseAttempt, 3, "subsequent save must still re-validate until a valid response arrives");
+  const putCalls = calls.filter(c => c.url === "/api/apps/app8" && c.method === "PUT");
+  assert.equal(putCalls.length, 1, "PUT should succeed once context preflight recovers");
+  assert.equal(putCalls[0].body.cwd, "C:\\Work\\fail-cwd");
+  assert.deepEqual(putCalls[0].body.commandSpec, spec);
+  assert.equal(appSave.disabled, false);
+  assert.equal(kindButtons.task.disabled, false);
+}
+
+console.log("NODE_OVERLAYS_BEHAVIOR_OK");
+process.exit(0);
+"""
+        script = script.replace("__CORE_URL__", json.dumps(core_url)).replace(
+            "__OVERLAYS_URL__", json.dumps(overlays_url)
+        )
+        completed = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"Node behavioral test failed:\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}",
+        )
+        self.assertIn("NODE_OVERLAYS_BEHAVIOR_OK", completed.stdout)
 
 
 if __name__ == "__main__":

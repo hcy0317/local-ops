@@ -10,6 +10,7 @@ API 契约与实现要点见 AGENTS.md。
 import functools
 import hashlib
 import errno
+import ipaddress
 import json
 import logging
 import ntpath
@@ -50,10 +51,12 @@ from localops.command_spec import (
     is_local_windows_path,
     legacy_command_spec,
     normalize_command_spec,
+    parse_command_line,
     platform_compatibility,
     prepared_invocation,
     python_command_spec,
     select_python_executable,
+    split_windows_command_line,
     static_preflight,
 )
 from localops.config_import import (
@@ -1430,6 +1433,93 @@ def scan_listeners():
     snapshot = PLATFORM.scan_listeners()
     _record_platform_issues(snapshot.status, snapshot.issues)
     return snapshot.listeners
+
+
+BIND_HOST_FLAGS = {
+    "--host", "-H", "--bind", "-b", "--listen", "--address", "--server.address",
+}
+
+
+def app_bind_is_loopback_only(app) -> bool:
+    """Only narrow conflict checks for an explicit, unambiguous loopback bind."""
+    spec = app.get("commandSpec") or {}
+    args = spec.get("args")
+    if spec.get("mode") == "legacy-posix" or args is None:
+        command = app.get("command") or spec.get("text")
+        if not isinstance(command, str) or any(c in command for c in "\x00\r\n"):
+            return False
+        if PLATFORM.name == "windows":
+            try:
+                argv, has_shell_meta = split_windows_command_line(command)
+            except CommandSpecError:
+                return False
+            if has_shell_meta:
+                return False
+        else:
+            argv = _single_posix_command_tokens(command)
+            if not argv or any("`" in arg or "$(" in arg for arg in argv):
+                return False
+        args = argv[1:]
+    found = False
+    tokens = iter(enumerate(args))
+    for index, arg in tokens:
+        flag, equals, value = arg.partition("=")
+        is_bind = flag in BIND_HOST_FLAGS
+        if is_bind:
+            if not equals:
+                _, value = next(tokens, (None, ""))
+        else:
+            # An endpoint following --upstream, --redis, etc. is not a bind.
+            previous = args[index - 1] if index else ""
+            if previous.startswith("-") and "=" not in previous:
+                continue
+            value = arg
+        endpoint = re.fullmatch(r"(\[[^\]]+\]|[\w.*-]*):([0-9]+)", value)
+        if endpoint:
+            if (not is_bind and app.get("port") is not None
+                    and endpoint.group(2) != str(app["port"])):
+                continue
+            value = endpoint.group(1)
+        elif not is_bind:
+            continue
+        host = value.strip("[]").casefold()
+        if host != "localhost":
+            try:
+                if not ipaddress.ip_address(host).is_loopback:
+                    return False
+            except ValueError:
+                return False
+        found = True
+    return found
+
+
+def _non_loopback_listener(host):
+    if not isinstance(host, str):
+        return False
+    try:
+        address = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+    except ValueError:
+        return False
+    if getattr(address, "ipv4_mapped", None) is not None:
+        address = address.ipv4_mapped
+    return not address.is_loopback and not address.is_unspecified
+
+
+def port_conflict_pids(listeners, port, app=None, exclude_pids=()) -> list[int]:
+    """Unknown, wildcard and address-less listeners must still block startup."""
+    pids = [pid for pid, listening_port in listeners
+            if listening_port == port and pid not in exclude_pids]
+    if (not pids or not isinstance(listeners, dict) or app is None
+            or not app_bind_is_loopback_only(app)):
+        return pids
+    conflicts = []
+    for pid in pids:
+        hosts = listeners[pid, port]
+        if isinstance(hosts, str):
+            hosts = (hosts,)
+        if not hosts or not all(_non_loopback_listener(host) for host in hosts):
+            conflicts.append(pid)
+    return conflicts
 
 
 def listener_open_host(listeners, port, pids=None):
@@ -2957,8 +3047,10 @@ def build_apps(
         port = app.get("port")
         configured_listeners = port_map.get(port, []) if port else []
         listening = bool(port and any(p in live for p in configured_listeners))
-        occupied = bool(port and configured_listeners and not listening)
-        owner_pid = configured_listeners[0] if occupied else None
+        conflicts = (port_conflict_pids(listeners, port, app, exclude_pids=live)
+                     if configured_listeners and not listening else [])
+        occupied = bool(conflicts)
+        owner_pid = conflicts[0] if occupied else None
         owner_info = listener_snap.get(owner_pid, {}) if owner_pid else {}
         owner_app = verified_owner.get(owner_pid)
         owner_cwd = listener_cwds.get(owner_pid) if owner_pid else None
@@ -3062,7 +3154,7 @@ def build_apps(
             "openHosts": open_hosts,
             "listening": listening,
             "portOccupied": occupied,
-            "portOccupiedPid": configured_listeners[0] if occupied else None,
+            "portOccupiedPid": owner_pid,
             "portOwner": port_owner,
             # 多张停止卡片可以共享常见开发端口；只有真正启动时的监听占用
             # 才是冲突。字段保留给旧前端兼容，但不再表示配置重复。
@@ -4391,7 +4483,7 @@ class KeepAliveSupervisor:
                 self._set_status(app["id"], attachedMisses=0)
                 return "running", None
             port = app.get("port")
-            if port and any(item_port == port for _, item_port in listeners):
+            if port and port_conflict_pids(listeners, port, app):
                 self._set_status(app["id"], attachedMisses=0)
                 return "unknown", "端口由无法匹配当前卡片身份的进程占用"
             entry = self.status(app["id"])
@@ -4433,15 +4525,11 @@ class KeepAliveSupervisor:
                 issue.get("detail") or issue.get("title") or "配置不可用"
             )}
         port = app.get("port")
-        occupied = [
-            (pid, observed_port)
-            for pid, observed_port in scan_listeners()
-            if observed_port == port
-        ] if port else []
+        occupied = port_conflict_pids(scan_listeners(), port, app) if port else []
         if occupied:
             return {
                 "ok": False,
-                "error": "端口 %d 已被 PID %d 占用" % (port, occupied[0][0]),
+                "error": f"端口 {port} 已被 PID {occupied[0]} 占用",
             }
         if PLATFORM.name == "windows":
             return start_windows_app(self.console.cfg, app)
@@ -4714,8 +4802,8 @@ SHELL_BUILTINS = {
 }
 
 
-def _simple_command_tokens(command):
-    """解析无管道/重定向/展开的简单命令；不确定时返回 None。"""
+def _single_posix_command_tokens(command):
+    """Tokenize one POSIX command without pipelines or redirections."""
     if not isinstance(command, str) or not command.strip():
         return []
     try:
@@ -4731,6 +4819,14 @@ def _simple_command_tokens(command):
     if any(token and all(char in "|&;<>()" for char in token)
            for token in tokens):
         return None
+    return tokens
+
+
+def _simple_command_tokens(command):
+    """解析无管道/重定向/展开的简单命令；不确定时返回 None。"""
+    tokens = _single_posix_command_tokens(command)
+    if not tokens:
+        return tokens
     # 健康检查绝不展开变量、通配符或命令替换；这类命令照常允许运行。
     if any(any(char in token for char in ("$", "*", "?", "[", "]", "`"))
            for token in tokens):
@@ -7067,6 +7163,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/project/detect":
                 self.handle_project_detect()
                 return
+            if path == "/api/command/parse":
+                self.handle_command_parse()
+                return
             if path == "/api/config/import/preview":
                 self.handle_config_import_preview()
                 return
@@ -7207,6 +7306,59 @@ class Handler(BaseHTTPRequestHandler):
             self.send_err(400, err, "INVALID_PATH")
             return
         self.send_json(result)
+
+    def handle_command_parse(self):
+        data, err = self.read_json_body()
+        if err:
+            self.send_err(400, err, "INVALID_REQUEST")
+            return
+        cwd = data.get("cwd")
+        if cwd is not None and not isinstance(cwd, str):
+            self.send_err(400, "cwd 必须是字符串或 null", "INVALID_REQUEST")
+            return
+        if isinstance(cwd, str):
+            cwd = cwd.strip() or None
+        elevated_task = (PLATFORM.name == "windows" and data.get("elevated") is True
+                         and data.get("kind") == "task")
+        has_spec = data.get("commandSpec") is not None
+        if has_spec:
+            # Context-only edits must not reinterpret the display string.
+            try:
+                spec = normalize_command_spec(data["commandSpec"])
+            except CommandSpecError as exc:
+                self.send_err(400, str(exc), "COMMAND_SPEC_INVALID")
+                return
+        else:
+            command = data.get("command")
+            if not isinstance(command, str) or not command.strip() or "\x00" in command:
+                self.send_err(400, "command 必须是非空且不含 NUL 的字符串", "INVALID_REQUEST")
+                return
+            if elevated_task:
+                spec = legacy_command_spec(command)
+            else:
+                spec = parse_command_line(command, cwd=cwd, platform_name=PLATFORM.name)
+        try:
+            if elevated_task:
+                if not has_spec:
+                    raise CommandSpecError("管理员批处理必须使用“选择脚本”生成的结构化命令")
+                spec = normalize_elevated_task_command_spec(spec)
+            compat = platform_compatibility(spec, cwd, PLATFORM.name)
+            if elevated_task and compat["status"] == "needs_review":
+                raise CommandSpecError(
+                    "管理员批处理不能运行待复核命令；请移除 .bat/.cmd 路径或参数中的 %、!、双引号或换行。"
+                )
+        except CommandSpecError as exc:
+            compat = {
+                "status": "blocked",
+                "reasons": [{
+                    "code": "ELEVATED_TASK_COMMAND_INVALID",
+                    "message": str(exc),
+                }],
+            }
+        self.send_json({
+            "ok": True, "command": display_command(spec),
+            "commandSpec": spec, "platformCompatibility": compat,
+        })
 
     def _import_available(self):
         if PLATFORM.name == "windows":
@@ -7768,10 +7920,9 @@ class Handler(BaseHTTPRequestHandler):
             }, 422)
             return
         port = app.get("port")
-        occupied = [(pid, p) for pid, p in scan_listeners() if p == port] if port else []
+        occupied = port_conflict_pids(scan_listeners(), port, app) if port else []
         if occupied:
-            self.send_json({"ok": False, "error": "端口 %d 已被 PID %d 占用" %
-                            (port, occupied[0][0])}, 409)
+            self.send_err(409, f"端口 {port} 已被 PID {occupied[0]} 占用")
             return
         if PLATFORM.name == "windows":
             self._send_windows_lifecycle_result(
@@ -8402,16 +8553,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_windows_lifecycle_result(stopped)
                 return
             port = app.get("port")
-            occupied = [
-                (pid, item_port)
-                for pid, item_port in scan_listeners()
-                if item_port == port
-            ] if port else []
+            occupied = port_conflict_pids(scan_listeners(), port, app) if port else []
             if occupied:
                 self.send_err(
                     409,
-                    "端口 %d 已被 PID %d 占用，旧应用已停止" %
-                    (port, occupied[0][0]),
+                    f"端口 {port} 已被 PID {occupied[0]} 占用，旧应用已停止",
                 )
                 return
             current = find_app(self.server.cfg.snapshot(), app_id)
@@ -8429,10 +8575,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         port = app.get("port")
-        occupied = [(pid, p) for pid, p in scan_listeners() if p == port] if port else []
+        occupied = port_conflict_pids(scan_listeners(), port, app) if port else []
         if occupied:
-            self.send_err(409, "端口 %d 已被 PID %d 占用，旧应用已停止" %
-                          (port, occupied[0][0]))
+            self.send_err(409, f"端口 {port} 已被 PID {occupied[0]} 占用，旧应用已停止")
             return
 
         latest = self.server.cfg.snapshot()

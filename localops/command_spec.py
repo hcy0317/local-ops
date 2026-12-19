@@ -6,7 +6,6 @@ Phase 4 runner and must not be added here.
 
 from __future__ import annotations
 
-import json
 import ntpath
 import os
 import re
@@ -298,6 +297,88 @@ def command_spec_for_executable(
     return direct_command_spec(target, args)
 
 
+def split_windows_command_line(command: str) -> tuple[list[str], bool]:
+    """Split one CRT command; reject shell operators or ambiguous quoting."""
+    if any(char in command for char in "\x00\r\n"):
+        raise CommandSpecError("command must be one line without NUL")
+    argv = []
+    has_shell_meta = False
+    i = 0
+    while i < len(command):
+        if command[i] in " \t":
+            i += 1
+            continue
+        arg = []
+        arg_start = i
+        quoted = False
+        while i < len(command) and (quoted or command[i] not in " \t"):
+            if command[i] == "\\":
+                start = i
+                while i < len(command) and command[i] == "\\":
+                    i += 1
+                if not command.startswith('"', i):
+                    arg.append(command[start:i])
+                    continue
+                # Before a quote, each pair yields one slash; an odd slash
+                # consumes the quote as a literal instead of a delimiter.
+                pairs, escaped = divmod(i - start, 2)
+                arg.append("\\" * pairs)
+                if escaped:
+                    arg.append('"')
+                    i += 1
+                    continue
+            if command[i] == '"':
+                # Of adjacent quotes, only a standalone empty argument is
+                # unambiguous across CRT and CommandLineToArgvW.
+                if command.startswith('""', i) and (
+                    i != arg_start or (i + 2 < len(command) and command[i + 2] not in " \t")
+                ):
+                    return [], True
+                quoted = not quoted
+            else:
+                if not quoted and (command[i] in "|&<>;`" or command.startswith("$(", i)):
+                    has_shell_meta = True
+                arg.append(command[i])
+            i += 1
+        if quoted:
+            raise CommandSpecError("unterminated double quote")
+        argv.append("".join(arg))
+    return argv, has_shell_meta
+
+
+def parse_command_line(
+    command: str,
+    *,
+    cwd: str | None = None,
+    platform_name: str = "windows",
+    env: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Only promote a single Windows invocation, never a shell program."""
+    if platform_name != "windows":
+        return legacy_command_spec(command)
+    if not command.strip():
+        return legacy_command_spec("")
+    try:
+        argv, has_shell_meta = split_windows_command_line(command)
+    except CommandSpecError:
+        return legacy_command_spec(command)
+    if has_shell_meta or not argv or not argv[0].strip():
+        return legacy_command_spec(command)
+    executable = argv[0]
+    if not is_local_windows_path(executable):
+        return direct_command_spec(executable, argv[1:])
+    if (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", executable)
+            or executable.startswith("/")
+            or executable.lower().endswith((".sh", ".bash", ".zsh", ".command"))
+            or executable.lower() in {
+                "export", "source", "unset", "alias", "cd", "eval", "exec", ".",
+            }):
+        return legacy_command_spec(command)
+    return command_spec_for_executable(
+        executable, argv[1:], platform_name="windows", env=env, cwd=cwd,
+    )
+
+
 def command_spec_for_script(
     path: str | os.PathLike[str],
     platform_name: str,
@@ -381,10 +462,23 @@ def python_command_spec(
 
 def _display_arg(value: str) -> str:
     if value and not any(
-        char.isspace() or char in "&|<>^()%!'\"`$;" for char in value
+        not char.isprintable() or char.isspace() or char in "&|<>^()%!'\"`$;"
+        for char in value
     ):
         return value
-    return json.dumps(value, ensure_ascii=False)
+    # CRT doubles backslash runs only before literal or closing quotes.
+    result = ['"']
+    slashes = 0
+    for char in value:
+        if char == '"':
+            result.append("\\" * (slashes + 1))
+        if ((char < " " and char != "\t") or "\x7f" <= char <= "\x9f"
+                or char in "\u2028\u2029"):
+            char = ascii(char)[1:-1]
+        result.append(char)
+        slashes = slashes + 1 if char == "\\" else 0
+    result.append("\\" * slashes + '"')
+    return "".join(result)
 
 
 def display_command(spec: object) -> str:

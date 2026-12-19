@@ -14,6 +14,7 @@ import server
 from localops.platform.contracts import ListenerSnapshot, ProcessSnapshot, ScanStatus
 from localops.platform.fake import FakePlatform
 from localops.platform.macos import MacOSPlatform
+from tests.windows.test_windows_server import HttpHarness
 
 
 class ParsingTests(unittest.TestCase):
@@ -48,6 +49,157 @@ class ParsingTests(unittest.TestCase):
             server.listener_open_host(listeners, 8000, {202}), "127.0.0.1")
         self.assertEqual(
             server.listener_open_host(listeners, 3000, {303}), "127.0.0.1")
+
+
+class CommandParseHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.http = HttpHarness()
+        self.addCleanup(self.http.close)
+        self.headers = self.http.session_headers()
+
+    def parse(self, payload, platform="windows"):
+        with mock.patch.object(server.PLATFORM, "name", platform):
+            status, body, _ = self.http.request(
+                "POST", "/api/command/parse", payload, self.headers,
+            )
+        return status, body
+
+    def test_malformed_requests_and_missing_session_are_rejected(self):
+        for payload in ({}, {"command": 1}, {"command": " \t"},
+                        {"command": "tool\x00.exe"}, {"command": "tool", "cwd": []}):
+            with self.subTest(payload=payload):
+                status, body = self.parse(payload)
+                self.assertEqual((status, body["code"]), (400, "INVALID_REQUEST"))
+        status, _, _ = self.http.request(
+            "POST", "/api/command/parse", {"command": "tool.exe"},
+            {"Content-Type": "application/json"},
+        )
+        self.assertIn(status, (401, 403))
+
+    def test_shell_and_missing_executable_report_different_reasons(self):
+        command = "python app.py | more"
+        status, body = self.parse({"command": command, "cwd": None})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["commandSpec"], server.legacy_command_spec(command))
+        self.assertEqual(body["platformCompatibility"]["status"], "needs_review")
+        status, body = self.parse({"command": r"\\server\share\tool.exe"})
+        self.assertEqual(status, 200)
+        compat = body["platformCompatibility"]
+        self.assertEqual(compat["status"], "blocked")
+        self.assertEqual(compat["reasons"][0]["code"], "PATH_NOT_FOUND")
+        status, body = self.parse({"command": command}, "macos")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["commandSpec"], server.legacy_command_spec(command))
+        self.assertEqual(body["platformCompatibility"]["status"], "ready")
+
+    def test_elevated_task_requires_existing_structured_script(self):
+        payload = {"command": "C:/Fixtures/job.cmd", "kind": "task", "elevated": True}
+        status, body = self.parse(payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["platformCompatibility"], {
+            "status": "blocked",
+            "reasons": [{
+                "code": "ELEVATED_TASK_COMMAND_INVALID",
+                "message": "管理员批处理必须使用“选择脚本”生成的结构化命令",
+            }],
+        })
+        self.assertIs(body["commandSpec"]["needsReview"], True)
+        self.assertEqual(body["commandSpec"], server.legacy_command_spec(payload["command"]))
+
+        script = os.path.join(self.http.temp_dir.name, "job.cmd")
+        with open(script, "wb"):
+            pass
+        spec = server.command_spec_for_executable(script)
+        with mock.patch.dict(os.environ, {"COMSPEC": sys.executable}):
+            status, body = self.parse({**payload, "commandSpec": spec})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["commandSpec"], spec)
+        self.assertEqual(body["platformCompatibility"], {"status": "ready", "reasons": []})
+
+    def test_elevated_task_rejects_direct_arguments_and_raw_shell(self):
+        for command in (r"C:\tools\run.exe --arg", "echo 1 && echo 2"):
+            with self.subTest(command=command):
+                status, body = self.parse({
+                    "command": command, "kind": "task", "elevated": True,
+                })
+                self.assertEqual(status, 200)
+                compat = body["platformCompatibility"]
+                self.assertEqual(compat["status"], "blocked")
+                self.assertEqual(compat["reasons"][0]["code"],
+                                 "ELEVATED_TASK_COMMAND_INVALID")
+
+    def test_recheck_uses_normalized_spec_and_new_context_not_display_text(self):
+        cwd = self.http.temp_dir.name
+        with open(os.path.join(cwd, "demo.exe"), "wb"):
+            pass
+        spec = server.direct_command_spec("demo.exe", [r"C:\My Files\main.py", ""])
+        payload = {"commandSpec": {**spec, "extra": 1}, "cwd": f" {cwd} "}
+        for update, expected in (({}, "ready"),
+                                 ({"command": "echo a && b"}, "ready"),
+                                 ({"cwd": os.path.join(cwd, "missing")}, "blocked"),
+                                 ({"kind": "task", "elevated": True}, "blocked")):
+            with self.subTest(update=update):
+                status, body = self.parse({**payload, **update})
+                self.assertEqual(status, 200)
+                self.assertEqual(body["commandSpec"], spec)
+                self.assertEqual(body["command"], server.display_command(spec))
+                self.assertEqual(body["platformCompatibility"]["status"], expected)
+        for invalid in ({}, [], {**spec, "args": [1]}):
+            with self.subTest(invalid=invalid):
+                status, body = self.parse({"command": "demo.exe", "commandSpec": invalid})
+                self.assertEqual((status, body["code"]), (400, "COMMAND_SPEC_INVALID"))
+
+    def test_null_spec_parses_command_with_blank_cwd_as_unset(self):
+        cwd = self.http.temp_dir.name
+        executable = os.path.join(cwd, "demo.exe")
+        with open(executable, "wb"):
+            pass
+        with mock.patch.dict(os.environ, {"PATH": cwd}):
+            status, body = self.parse({
+                "command": "demo.exe", "commandSpec": None, "cwd": "   ",
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(body["commandSpec"], server.direct_command_spec(executable))
+        self.assertEqual(body["platformCompatibility"]["status"], "ready")
+
+    def test_elevated_batch_blocks_arguments_that_need_cmd_review(self):
+        for suffix in ("bat", "cmd"):
+            script = os.path.join(self.http.temp_dir.name, "job." + suffix)
+            with open(script, "wb"):
+                pass
+            for arg in ("%PATH%", "bang!", 'embedded"quote'):
+                with self.subTest(script=script, arg=arg), \
+                        mock.patch.dict(os.environ, {"COMSPEC": sys.executable}):
+                    spec = server.command_spec_for_executable(script, [arg])
+                    payload = {"commandSpec": spec, "kind": "task"}
+                    status, body = self.parse(payload)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body["platformCompatibility"]["status"], "needs_review")
+                    status, body = self.parse({**payload, "elevated": True})
+                    self.assertEqual(status, 200)
+                    compat = body["platformCompatibility"]
+                    self.assertEqual(compat["status"], "blocked")
+                    self.assertEqual(compat["reasons"][0]["code"], "ELEVATED_TASK_COMMAND_INVALID")
+
+    def test_parse_returns_ready_spec_without_saving_or_executing(self):
+        cwd = self.http.temp_dir.name
+        path = os.path.join(cwd, "工具.exe")
+        with open(path, "wb") as handle:
+            handle.write(b"not executable")
+        before = self.http.cfg.snapshot()
+        status, body = self.parse({
+            "command": '工具.exe --host 127.0.0.1 --port 8766 "中文 & literal"',
+            "cwd": cwd, "kind": "service",
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        spec = server.direct_command_spec(path, [
+            "--host", "127.0.0.1", "--port", "8766", "中文 & literal",
+        ])
+        self.assertEqual(body["commandSpec"], spec)
+        self.assertEqual(body["command"], server.display_command(spec))
+        self.assertEqual(body["platformCompatibility"], {"status": "ready", "reasons": []})
+        self.assertEqual(self.http.cfg.snapshot(), before)
 
 
 class OriginAttributionTests(unittest.TestCase):
@@ -431,9 +583,13 @@ class ConfigTests(unittest.TestCase):
                 backup = json.load(f)
             self.assertEqual(current["watchedKeywords"], ["node", "ffmpeg"])
             self.assertEqual(backup["watchedKeywords"], ["node"])
-            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
-            self.assertEqual(oct(os.stat(path + ".bak").st_mode & 0o777),
-                             "0o600")
+            if os.name == "nt":
+                server.PLATFORM.verify_private_file(path)
+                server.PLATFORM.verify_private_file(path + ".bak")
+            else:
+                self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+                self.assertEqual(oct(os.stat(path + ".bak").st_mode & 0o777),
+                                 "0o600")
 
     def test_post_replace_acl_failure_keeps_memory_and_disk_consistent(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1105,7 +1261,132 @@ class LaunchEnvironmentTests(unittest.TestCase):
         self.assertIn("node: No such file", message)
 
 
+class PortConflictTests(unittest.TestCase):
+    def test_loopback_detection_requires_only_explicit_loopback_binds(self):
+        for flag in ("--host", "-H", "--bind", "-b", "--listen", "--address",
+                     "--server.address"):
+            for args in ([flag, "127.0.0.2"], [flag + "=localhost"], [flag, "::1"]):
+                with self.subTest(args=args):
+                    app = {"commandSpec": server.direct_command_spec("tool", args)}
+                    self.assertTrue(server.app_bind_is_loopback_only(app))
+        for value in ("127.0.0.1:8765", "[::1]:8765", "localhost:8765"):
+            command = f'tool "{value}"'
+            app = {"command": command, "commandSpec": server.legacy_command_spec(command)}
+            self.assertTrue(server.app_bind_is_loopback_only(app))
+        for args in ([], ["--port", "8765"], ["--bind", "*"], ["--host=0.0.0.0"],
+                     ["--listen", "::"], ["--host", "localhost", "-b", "192.168.0.1"],
+                     ["--host=::1", "--bind=0.0.0.0:8765"], ["--host=unknown"]):
+            with self.subTest(args=args):
+                app = {"command": "tool --host 127.0.0.1",
+                       "commandSpec": server.direct_command_spec("tool", args)}
+                self.assertFalse(server.app_bind_is_loopback_only(app))
+
+    def test_only_positional_endpoints_on_the_configured_port_imply_a_bind(self):
+        for flag, endpoint in (("--upstream", "127.0.0.1:9000"),
+                               ("--redis", "127.0.0.1:6379"),
+                               ("--to", "localhost:8080")):
+            with self.subTest(flag=flag):
+                app = {"commandSpec": server.direct_command_spec("tool", [flag, endpoint])}
+                self.assertFalse(server.app_bind_is_loopback_only(app))
+        app = {"command": "manage.py runserver 127.0.0.1:8000", "port": 8001}
+        self.assertFalse(server.app_bind_is_loopback_only(app))
+        app["port"] = 8000
+        self.assertTrue(server.app_bind_is_loopback_only(app))
+        self.assertTrue(server.app_bind_is_loopback_only({
+            "command": "tool --verbose --host localhost --redis 192.168.0.1:6379",
+        }))
+
+    def test_legacy_binds_reject_compound_commands_on_both_platforms(self):
+        for platform in ("windows", "macos"):
+            with mock.patch.object(server.PLATFORM, "name", platform):
+                for operator in ("|", "&&", ";", "<", ">", "`other`", "$(other)",
+                                 "\r", "\n", '"unfinished'):
+                    with self.subTest(platform=platform, operator=operator):
+                        command = f"tool --host 127.0.0.1 {operator} other"
+                        app = {"command": command, "commandSpec": server.legacy_command_spec(command)}
+                        self.assertFalse(server.app_bind_is_loopback_only(app))
+                self.assertFalse(server.app_bind_is_loopback_only({
+                    "command": "tool --host 127.0.0.1&&other",
+                }))
+                self.assertTrue(server.app_bind_is_loopback_only({
+                    "command": 'tool --host localhost "A & B"',
+                }))
+        with mock.patch.object(server.PLATFORM, "name", "windows"):
+            self.assertTrue(server.app_bind_is_loopback_only({
+                "command": r"C:\O'Neil\tool.exe --host localhost",
+            }))
+
+    def test_ipv4_mapped_loopback_and_unspecified_listeners_still_conflict(self):
+        app = {"command": "tool --host 127.0.0.1", "port": 8765}
+        listeners = {
+            (1, 8765): {"::ffff:127.0.0.1"},
+            (2, 8765): {"::ffff:0.0.0.0"},
+            (3, 8765): {"::ffff:192.168.1.12"},
+        }
+        self.assertEqual(server.port_conflict_pids(listeners, 8765, app), [1, 2])
+
+    def test_unknown_mixed_and_legacy_listeners_still_conflict(self):
+        app = {"command": "tool --bind [::1]:8765"}
+        snapshot = {
+            (1, 8765): {"100.90.0.1", "[fd7a:115c:a1e0::22e2:2e7b%10]"},
+            (2, 8765): set(), (3, 8765): {"unknown"}, (4, 8765): {"localhost"},
+            (5, 8765): {"100.90.0.1", "127.0.0.2"}, (6, 8765): {"::"},
+            (7, 8766): {"*"},
+        }
+        self.assertEqual(server.port_conflict_pids(snapshot, 8765, app, {6}), [2, 3, 4, 5])
+        self.assertCountEqual(server.port_conflict_pids(set(snapshot), 8765, app),
+                              [1, 2, 3, 4, 5, 6])
+        for other in (None, {"command": "tool"}, {"command": "tool --bind 0.0.0.0"}):
+            self.assertEqual(server.port_conflict_pids(snapshot, 8765, other),
+                             [1, 2, 3, 4, 5, 6])
+
+    def test_start_only_blocks_on_matching_address_and_reports_its_pid(self):
+        http = HttpHarness()
+        self.addCleanup(http.close)
+        headers = http.session_headers()
+        spec = server.direct_command_spec(sys.executable, ["--host=127.0.0.1"])
+        http.cfg.update(lambda cfg: cfg["apps"].append({
+            **server.Config.APP_DEFAULT, "id": "deadbeef", "name": "墨迹工作台",
+            "command": server.display_command(spec), "commandSpec": spec, "port": 8765,
+        }))
+        listeners = {(999, 8765): {"100.90.0.1", "fd7a:115c:a1e0::22e2:2e7b"}}
+        platform = FakePlatform(name="windows", listeners=ListenerSnapshot(
+            ScanStatus.OK, listeners,
+        ))
+        with mock.patch.object(server, "PLATFORM", platform), \
+                mock.patch.object(server, "start_windows_app", return_value={
+                    "ok": True, "pid": 321,
+                }):
+            path = "/api/apps/deadbeef/start"
+            payload = {"expectedGeneration": None}
+            status, body, _ = http.request("POST", path, payload, headers)
+            self.assertEqual((status, body), (200, {"ok": True, "pid": 321}))
+            listeners[123, 8765] = {"::"}
+            status, body, _ = http.request("POST", path, payload, headers)
+            self.assertEqual(status, 409)
+            self.assertIn("PID 123", body["error"])
+
+
 class StateTests(unittest.TestCase):
+    def test_loopback_app_ignores_only_nonlocal_listeners_in_state(self):
+        app = {**server.Config.APP_DEFAULT, "id": "worklog", "name": "墨迹工作台",
+               "command": "python.exe --host 127.0.0.1 --port 8765", "port": 8765,
+               "commandSpec": server.direct_command_spec(
+                   "python.exe", ["--host", "127.0.0.1", "--port", "8765"])}
+        listeners = {(999, 8765): {"100.90.0.1", "fd7a:115c:a1e0::22e2:2e7b"}}
+        with mock.patch.object(server, "PLATFORM", FakePlatform(name="windows")):
+            row = server.build_apps({"apps": [app]}, listeners)[0]
+            self.assertFalse(row["portOccupied"])
+            self.assertIsNone(row["portOccupiedPid"])
+            self.assertIsNone(row["portOwner"])
+            for address in ("127.0.0.1", "::1", "0.0.0.0", "::", "*"):
+                with self.subTest(address=address):
+                    listeners[123, 8765] = {address}
+                    row = server.build_apps({"apps": [app]}, listeners)[0]
+                    self.assertTrue(row["portOccupied"])
+                    self.assertEqual(row["portOccupiedPid"], 123)
+                    self.assertEqual(row["portOwner"]["pid"], 123)
+
     def test_app_and_service_expose_ipv6_aware_open_host(self):
         app = {**server.Config.APP_DEFAULT, "id": "vite", "name": "公众号排版",
                "command": "npm run dev", "cwd": "/tmp/vite", "port": 5173}

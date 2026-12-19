@@ -12,11 +12,13 @@ from localops.command_spec import (
     display_command,
     legacy_command_spec,
     normalize_command_spec,
+    parse_command_line,
     platform_compatibility,
     prepared_invocation,
     python_command_spec,
     resolve_windows_executable,
     shell_command_spec,
+    split_windows_command_line,
     static_preflight,
 )
 
@@ -43,6 +45,96 @@ SPECIAL_ARGUMENTS = [
 
 
 class CommandSpecValidationTests(unittest.TestCase):
+    def test_display_round_trips_windows_paths_and_quoted_arguments(self):
+        args = [r"C:\My Projects\main.py", "C:\\Output Files\\",
+                r"D:\项目　文件\run.cmd", r'prefix\\"literal', *SPECIAL_ARGUMENTS]
+        for suffix in ("exe", "py", "bat", "cmd", "ps1"):
+            with self.subTest(suffix=suffix):
+                path = rf"C:\My Tools\run file.{suffix}"
+                spec = command_spec_for_executable(path, args, env={})
+                displayed = display_command(spec)
+                self.assertTrue(displayed.startswith(f'"{path}" "{args[0]}" '))
+                self.assertEqual(parse_command_line(displayed, env={}), spec)
+        displayed = display_command(direct_command_spec("tool.exe", ["a\r\nb\t\x1b"]))
+        self.assertNotRegex(displayed, r"[\x00-\x08\x0a-\x1f]")
+
+    def test_display_round_trips_literal_tab(self):
+        spec = direct_command_spec("tool.exe", ["x\ty"])
+        displayed = display_command(spec)
+        self.assertEqual(displayed, 'tool.exe "x\ty"')
+        self.assertEqual(split_windows_command_line(displayed), (["tool.exe", "x\ty"], False))
+        self.assertEqual(parse_command_line(displayed, env={}), spec)
+
+    def test_parse_quoted_script_selects_structured_mode(self):
+        for suffix, mode in (("bat", "cmd"), ("cmd", "cmd"),
+                             ("ps1", "powershell"), ("exe", "direct")):
+            with self.subTest(suffix=suffix):
+                path = rf"D:\项目 & Tools\run file.{suffix}"
+                spec = parse_command_line(f'"{path}" "中文 & literal" ""')
+                self.assertEqual(spec["mode"], mode)
+                self.assertEqual(spec["executable"], path)
+                self.assertEqual(spec["args"], ["中文 & literal", ""])
+                self.assertFalse(spec["needsReview"])
+                self.assertIsNone(spec["text"])
+
+    def test_shell_operators_only_count_outside_quotes(self):
+        for operator in ("|", "&&", "<", ">", ";", "`", "$(echo)"):
+            with self.subTest(operator=operator):
+                command = f'tool.exe "a {operator} b"'
+                self.assertEqual(split_windows_command_line(command),
+                                 (["tool.exe", f"a {operator} b"], False))
+                shell = f"tool.exe {operator} echo"
+                self.assertTrue(split_windows_command_line(shell)[1])
+                self.assertEqual(parse_command_line(shell), legacy_command_spec(shell))
+
+    def test_invalid_windows_syntax_and_posix_commands_never_auto_promote(self):
+        with self.assertRaises(CommandSpecError):
+            split_windows_command_line("bad\x00command")
+        for invalid in ('tool "unfinished', "a\rb", "a\nb"):
+            with self.subTest(invalid=invalid), self.assertRaises(CommandSpecError):
+                split_windows_command_line(invalid)
+            self.assertEqual(parse_command_line(invalid), legacy_command_spec(invalid))
+        for command in ("FOO=1 tool", "/usr/bin/env tool", "./run.sh", "init.bash",
+                        "test.zsh", "boot.command", "source env", "cd tools", '"" arg'):
+            with self.subTest(command=command):
+                self.assertEqual(parse_command_line(command), legacy_command_spec(command))
+        self.assertEqual(parse_command_line("   "), legacy_command_spec(""))
+        self.assertEqual(parse_command_line("tool.exe", platform_name="macos"),
+                         legacy_command_spec("tool.exe"))
+
+    def test_nonlocal_executable_is_blocked_without_probing(self):
+        for path in (r"\\server\share\run.cmd", "//server/share/tool.exe", r"\??\C:\run.exe"):
+            with self.subTest(path=path), mock.patch("os.path.isfile") as isfile:
+                spec = parse_command_line(f'"{path}" arg')
+                self.assertEqual(spec, direct_command_spec(path, ["arg"]))
+                compat = platform_compatibility(spec)
+                self.assertEqual(compat["status"], "blocked")
+                self.assertEqual(compat["reasons"][0]["code"], "PATH_NOT_FOUND")
+                isfile.assert_not_called()
+
+    def test_parse_edited_worklog_command_preserves_windows_argv(self):
+        python = r"C:\Users\alice\Projects\worklog-demo\.venv\Scripts\python.exe"
+        for port in ("8765", "8766"):
+            command = f'"{python}" -m worklog_demo --host 127.0.0.1 --port {port}'
+            self.assertEqual(parse_command_line(command), direct_command_spec(
+                python, ["-m", "worklog_demo", "--host", "127.0.0.1", "--port", port],
+            ))
+
+    def test_windows_split_preserves_quotes_backslashes_and_empty_args(self):
+        command = r'"C:\项目 空格\tool.exe" "中文 & literal" "" "a\\" a\"b "a\"b"'
+        self.assertEqual(split_windows_command_line(command), (
+            [r"C:\项目 空格\tool.exe", "中文 & literal", "", "a\\", 'a"b', 'a"b'],
+            False,
+        ))
+
+    def test_ambiguous_adjacent_quotes_require_review(self):
+        for command in ('tool.exe "a""b c"', 'tool.exe """', 'tool.exe "a""b"'):
+            with self.subTest(command=command):
+                self.assertTrue(split_windows_command_line(command)[1])
+                spec = parse_command_line(command)
+                self.assertEqual(spec, legacy_command_spec(command))
+                self.assertEqual(platform_compatibility(spec)["status"], "needs_review")
+
     def test_normalize_returns_only_fixed_keys_and_copies_args(self):
         value = {
             **direct_command_spec("python.exe", ["-m", "http.server"]),
@@ -294,9 +386,11 @@ class WindowsDetectionAndPreflightTests(unittest.TestCase):
 
             resolved_npm = resolve_windows_executable("npm", env=env)
             resolved_pnpm = resolve_windows_executable("pnpm", env=env)
+            parsed = parse_command_line("npm run dev", env=env)
             npm_spec = command_spec_for_executable(
                 "npm", ["run", "dev"], env=env
             )
+            self.assertEqual(parsed, npm_spec)
             pnpm_spec = command_spec_for_executable(
                 "pnpm", ["run", "dev"], env=env
             )

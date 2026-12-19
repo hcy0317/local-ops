@@ -3204,6 +3204,10 @@ class WindowsPlatform:
                 | win32process.CREATE_NEW_PROCESS_GROUP
                 | win32process.CREATE_UNICODE_ENVIRONMENT
             )
+            # AllocConsole uses the runner's startup settings for its private window.
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
             with open(expected_log, "ab", buffering=0) as runner_log:
                 self.verify_private_file(expected_log)
                 process = subprocess.Popen(
@@ -3217,6 +3221,7 @@ class WindowsPlatform:
                     stderr=runner_log,
                     close_fds=True,
                     creationflags=flags,
+                    startupinfo=startup,
                 )
             deadline = time.monotonic() + _RUNNER_PREPARE_TIMEOUT
             while time.monotonic() < deadline:

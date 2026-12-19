@@ -5092,14 +5092,18 @@ def detect_project(root):
     if requirements is not None:
         note_file("requirements.txt", requirements)
     py_deps = "\n".join(text for text in (pyproject, requirements) if text).lower()
-    python_runner = "uv run" if os.path.isfile(os.path.join(root, "uv.lock")) else "python3 -m"
+    python_runner = None
     if os.path.isfile(os.path.join(root, "uv.lock")):
         note_file("uv.lock")
+        python_runner = "uv"
+    elif os.path.isfile(os.path.join(root, "poetry.lock")):
+        note_file("poetry.lock")
+        python_runner = "poetry"
     if os.path.isfile(os.path.join(root, "manage.py")):
         note_file("manage.py")
-        prefix = "uv run python" if python_runner == "uv run" else "python3"
-        django_spec = (native_spec("uv", ["run", "python", "manage.py", "runserver"])
-                       if python_runner == "uv run" else
+        prefix = python_runner + " run python" if python_runner else "python3"
+        django_spec = (native_spec(python_runner, ["run", "python", "manage.py", "runserver"])
+                       if python_runner else
                        python_command_spec(
                            ["manage.py", "runserver"],
                            platform_name=PLATFORM.name,
@@ -5122,9 +5126,9 @@ def detect_project(root):
                 r"(?m)^\s*(?:import\s+flask\b|from\s+flask\b)", module_text)
             if "streamlit" in py_deps or imports_streamlit:
                 note_file(module_file, module_text)
-                prefix = "uv run" if python_runner == "uv run" else "python3 -m"
-                streamlit_spec = (native_spec("uv", ["run", "streamlit", "run", module_file])
-                                  if python_runner == "uv run" else
+                prefix = python_runner + " run" if python_runner else "python3 -m"
+                streamlit_spec = (native_spec(python_runner, ["run", "streamlit", "run", module_file])
+                                  if python_runner else
                                   python_command_spec(
                                       ["-m", "streamlit", "run", module_file],
                                       platform_name=PLATFORM.name,
@@ -5137,10 +5141,10 @@ def detect_project(root):
                 break
             if "fastapi" in py_deps or imports_fastapi:
                 note_file(module_file, module_text)
-                prefix = "uv run" if python_runner == "uv run" else "python3 -m"
+                prefix = python_runner + " run" if python_runner else "python3 -m"
                 uvicorn_args = ["uvicorn", "%s:app" % module, "--reload"]
-                fastapi_spec = (native_spec("uv", ["run", *uvicorn_args])
-                                if python_runner == "uv run" else
+                fastapi_spec = (native_spec(python_runner, ["run", *uvicorn_args])
+                                if python_runner else
                                 python_command_spec(
                                     ["-m", *uvicorn_args],
                                     platform_name=PLATFORM.name,
@@ -5153,10 +5157,10 @@ def detect_project(root):
                 break
             if "flask" in py_deps or imports_flask:
                 note_file(module_file, module_text)
-                prefix = "uv run" if python_runner == "uv run" else "python3 -m"
+                prefix = python_runner + " run" if python_runner else "python3 -m"
                 flask_args = ["flask", "--app", module, "run", "--debug"]
-                flask_spec = (native_spec("uv", ["run", *flask_args])
-                              if python_runner == "uv run" else
+                flask_spec = (native_spec(python_runner, ["run", *flask_args])
+                              if python_runner else
                               python_command_spec(
                                   ["-m", *flask_args],
                                   platform_name=PLATFORM.name,

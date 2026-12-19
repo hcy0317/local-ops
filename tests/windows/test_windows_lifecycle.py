@@ -422,6 +422,31 @@ class IsolatedWindowsLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
+    def test_managed_process_console_is_hidden(self):
+        probe_path = os.path.join(self.temp.name, "console-visibility.json")
+        code = "; ".join((
+            "import ctypes, json, time",
+            "from pathlib import Path",
+            "ctypes.windll.kernel32.GetConsoleWindow.restype = ctypes.c_void_p",
+            "ctypes.windll.user32.IsWindowVisible.argtypes = [ctypes.c_void_p]",
+            "window = ctypes.windll.kernel32.GetConsoleWindow()",
+            "visibility = {'hasConsole': bool(window), 'visible': bool(ctypes.windll.user32.IsWindowVisible(window))}",
+            f"Path({probe_path!r}).write_text(json.dumps(visibility), encoding='utf-8')",
+            "time.sleep(60)",
+        ))
+        identity = self._launch(code)
+        self._activate(identity)
+        self.assertTrue(
+            self._wait(lambda: os.path.isfile(probe_path)),
+            self._console_output_tail(os.path.join(
+                self.platform.runtime_paths().logs_dir, identity.app_id + ".log"
+            )),
+        )
+        with open(probe_path, encoding="utf-8") as stream:
+            visibility = json.load(stream)
+        self.assertTrue(visibility["hasConsole"], visibility)
+        self.assertFalse(visibility["visible"], visibility)
+
     def test_win_life_001_python_http_listener_log_and_job_state(self):
         port = self._free_port()
         code = (

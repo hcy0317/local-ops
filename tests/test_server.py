@@ -255,6 +255,7 @@ class AppHealthTests(unittest.TestCase):
             self.assertEqual(proc.wait(timeout=3), 130)
 
 
+@mock.patch.object(server.PLATFORM, "name", "macos")
 class ProjectDetectionTests(unittest.TestCase):
     def test_package_json_uses_lockfile_runner_and_framework_port(self):
         with tempfile.TemporaryDirectory() as td:
@@ -311,6 +312,47 @@ class ProjectDetectionTests(unittest.TestCase):
         self.assertIsNone(static_error)
         self.assertEqual(static["candidates"][0]["command"],
                          "python3 -m http.server 8000")
+
+    def test_poetry_projects_use_structured_runner_on_macos_and_windows(self):
+        projects = (
+            ("manage.py", "", "poetry run python manage.py runserver",
+             ["run", "python", "manage.py", "runserver"], 8000),
+            ("main.py", "from fastapi import FastAPI\n", "poetry run uvicorn main:app --reload",
+             ["run", "uvicorn", "main:app", "--reload"], 8000),
+            ("app.py", "import flask\n", "poetry run flask --app app run --debug",
+             ["run", "flask", "--app", "app", "run", "--debug"], 5000),
+            ("app.py", "import streamlit\n", "poetry run streamlit run app.py",
+             ["run", "streamlit", "run", "app.py"], 8501),
+        )
+        for platform_name in ("macos", "windows"):
+            for filename, source, command, args, port in projects:
+                with self.subTest(platform=platform_name, command=command), \
+                        tempfile.TemporaryDirectory() as td:
+                    for name, text in (("poetry.lock", ""), (filename, source)):
+                        with open(os.path.join(td, name), "w", encoding="utf-8") as stream:
+                            stream.write(text)
+                    with mock.patch.object(server.PLATFORM, "name", platform_name):
+                        result, error = server.detect_project(td)
+                    self.assertIsNone(error)
+                    candidate = result["candidates"][0]
+                    if platform_name == "macos":
+                        self.assertEqual(candidate["command"], command)
+                    self.assertEqual(candidate["commandSpec"]["args"], args)
+                    self.assertEqual(candidate["port"], port)
+                    self.assertIn("poetry.lock", result["files"])
+
+    def test_uv_lock_keeps_priority_over_poetry_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            for name, source in (("uv.lock", ""), ("poetry.lock", ""),
+                                 ("main.py", "from fastapi import FastAPI\n")):
+                with open(os.path.join(td, name), "w", encoding="utf-8") as stream:
+                    stream.write(source)
+            result, error = server.detect_project(td)
+        self.assertIsNone(error)
+        self.assertEqual(result["candidates"][0]["commandSpec"]["args"],
+                         ["run", "uvicorn", "main:app", "--reload"])
+        self.assertIn("uv.lock", result["files"])
+        self.assertNotIn("poetry.lock", result["files"])
 
     def test_invalid_folder_returns_a_clear_error(self):
         result, error = server.detect_project("/path/that/does/not/exist")

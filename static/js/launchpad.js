@@ -2,15 +2,17 @@
 /* ============================================================
    launchpad.js — 启动台：应用卡片 / 拖拽排序 / 端口诊断 / 启动诊断
    ============================================================ */
-import { $, el, setText, setChildren, setKpi, setKpiUnit, icon, iconBtn, escapeHtml,
-  post, del, act, toast, openLayer, closeLayer, reconcile,
+import { $, el, setText, setAttr, setHidden, setDisabled, setChildren, setKpi,
+  setKpiUnit, reconcile, filterRows } from './dom.js';
+import { icon, iconBtn, escapeHtml,
+  post, del, act, toast, openLayer, closeLayer,
   state, findApp, fmtUptime, fmtDuration, taskExitStatus,
   localServiceUrl, hasCapability, platformPresentation,
   currentPlatform } from './core.js';
 import { openConfirm, openAppModal, openLogs, getIconVer,
   refreshLifecycleState, offerForceStopAfterTimeout,
   openBrokerPassword } from './overlays.js';
-import { configuredPort, actualPorts, hasPortMismatch,
+import { configuredPort, hasPortMismatch,
   preferredOpenPort, displayedPorts, portIsOpenable,
   appLinkUrl, appIsOpenable } from './ports.js';
 import { elevatedControlGate, lifecyclePayload, lifecycleSnapshot,
@@ -69,8 +71,7 @@ function updateCardGlow(card, app) {
 }
 
 const FAVICON_RETRY_DELAYS = [5000, 15000, 60000];
-function maybeFetchFavicon(card, app) {
-  const port = preferredOpenPort(app);
+function maybeFetchFavicon(card, app, port) {
   if (app.icon || app.glyph || !app.running || !port) {
     if (app.favicon) card._favFetch = null;
     return;
@@ -270,47 +271,47 @@ function updateAppCard(card, app) {
   /* 图标优先级：上传图片 > glyph（Lucide）> 站点 favicon（自动抓取）> 名称首字 */
   const v = getIconVer(app.id);
   if (app.icon) {
-    r.iconImg.classList.remove('fav');
+    r.iconImg.classList.toggle('fav', false);
     const src = app.icon + (v ? '?v=' + v : '');
     if (r.iconImg.getAttribute('src') !== src) {
       r.iconImg._failedSrc = '';
       r.iconImg.src = src;
     }
     const failed = r.iconImg._failedSrc === src;
-    r.iconImg.hidden = failed;
-    r.iconGlyph.hidden = true;
-    r.iconTxt.hidden = !failed;
+    setHidden(r.iconImg, failed);
+    setHidden(r.iconGlyph, true);
+    setHidden(r.iconTxt, !failed);
     if (failed) setText(r.iconTxt, app.name ? [...app.name][0].toUpperCase() : '?');
   } else if (app.glyph && window.LUCIDE && window.LUCIDE[app.glyph]) {
     if (r._glyph !== app.glyph) {
       r._glyph = app.glyph;
       setChildren(r.iconGlyph, icon(app.glyph, 22));
     }
-    r.iconGlyph.hidden = false;
-    r.iconImg.hidden = true;
-    r.iconTxt.hidden = true;
+    setHidden(r.iconGlyph, false);
+    setHidden(r.iconImg, true);
+    setHidden(r.iconTxt, true);
   } else if (app.favicon) {
-    r.iconImg.classList.add('fav');
+    r.iconImg.classList.toggle('fav', true);
     if (r.iconImg.getAttribute('src') !== app.favicon) {
       r.iconImg._failedSrc = '';
       r.iconImg.src = app.favicon;
     }
     const failed = r.iconImg._failedSrc === app.favicon;
-    r.iconImg.hidden = failed;
-    r.iconGlyph.hidden = true;
-    r.iconTxt.hidden = !failed;
+    setHidden(r.iconImg, failed);
+    setHidden(r.iconGlyph, true);
+    setHidden(r.iconTxt, !failed);
     if (failed) setText(r.iconTxt, app.name ? [...app.name][0].toUpperCase() : '?');
   } else {
     r._glyph = null;
-    r.iconImg.hidden = true;
-    r.iconGlyph.hidden = true;
-    r.iconTxt.hidden = false;
+    setHidden(r.iconImg, true);
+    setHidden(r.iconGlyph, true);
+    setHidden(r.iconTxt, false);
     setText(r.iconTxt, app.name ? [...app.name][0].toUpperCase() : '?');
   }
   setText(r.name, app.name || '');
-  r.name.title = app.name || '';
+  setAttr(r.name, 'title', app.name || '');
   setText(r.cmd, app.command || '');
-  r.cmd.title = app.command || '';
+  setAttr(r.cmd, 'title', app.command || '');
   /* 状态副行：运行态、端口冲突，以及服务/任务上次退出结果。 */
   const kind = app.kind || 'service';
   const isTask = kind === 'task';
@@ -339,15 +340,15 @@ function updateAppCard(card, app) {
             : elevatedProgram ? '管理员启动'
             : regularProgram ? '常规启动' : '';
   setText(r.runtimeBadge, runtimeLabel);
-  r.runtimeBadge.hidden = !runtimeLabel;
-  r.runtimeBadge.title = managedService ? 'Local Ops 受管服务'
+  setHidden(r.runtimeBadge, !runtimeLabel);
+  setAttr(r.runtimeBadge, 'title', managedService ? 'Local Ops 受管服务'
     : managedTask ? 'Local Ops 本地批处理任务'
       : isScheduled ? 'Windows 计划任务'
         : isDocker ? (app.runtimeSource === 'dockerCompose'
           ? 'Docker Compose' : 'Docker 容器')
           : elevatedTask ? '通过管理员代理运行批处理任务'
             : elevatedProgram ? '通过管理员代理启动'
-            : regularProgram ? '使用当前用户权限启动' : '';
+            : regularProgram ? '使用当前用户权限启动' : '');
   const scheduledState = isScheduled && app.scheduledTask
     ? app.scheduledTask.state : '';
   const scheduledReady = isScheduled
@@ -472,20 +473,18 @@ function updateAppCard(card, app) {
   setText(r.stText, stTxt);
   r.stText.classList.toggle('fail', stFail);
   setText(r.taskHistory, taskHistoryText);
-  r.taskHistory.hidden = !taskHistoryText;
-  r.taskHistory.title = taskHistoryText;
-  r.status.title = taskHistoryText ? stTxt + ' · ' + taskHistoryText : stTxt;
-  card.setAttribute('aria-label', (app.name || '未命名应用') + '，' + stTxt +
-    '。按空格开始排序');
+  setHidden(r.taskHistory, !taskHistoryText);
+  setAttr(r.taskHistory, 'title', taskHistoryText);
+  setAttr(r.status, 'title', taskHistoryText ? stTxt + ' · ' + taskHistoryText : stTxt);
   /* 运行中展示并打开实际监听端口；停止时才展示配置端口。 */
   const effPorts = displayedPorts(app);
   const effPort = preferredOpenPort(app);
   const pageUrl = appLinkUrl(app);
   const pageOpenable = appIsOpenable(app);
-  r.copy.hidden = !pageUrl;
-  r.open.hidden = !pageOpenable;
+  setHidden(r.copy, !pageUrl);
+  setHidden(r.open, !pageOpenable);
   if (effPort) {
-    r.stPort.hidden = false;
+    setHidden(r.stPort, false);
     const portText = portMismatch
       ? ':' + effPort + (effPorts.length > 1 ? ' +' + (effPorts.length - 1) : '') +
         ' ≠ :' + configuredPort(app)
@@ -513,35 +512,35 @@ function updateAppCard(card, app) {
     r.stPort.classList.toggle('clickable', openable && !diagnostic);
     r.stPort.classList.toggle('diagnostic', diagnostic);
     if (app.portConflict) {
-      r.stPort.title = '与“' + (app.portConflictApps || []).join('、') +
-        '”重复，请编辑端口';
+      setAttr(r.stPort, 'title', '与“' + (app.portConflictApps || []).join('、') +
+        '”重复，请编辑端口');
     } else if (app.portOccupied) {
-      r.stPort.title = '端口被 PID ' + (app.portOccupiedPid || '?') + ' 占用';
+      setAttr(r.stPort, 'title', '端口被 PID ' + (app.portOccupiedPid || '?') + ' 占用');
     } else if (portMismatch) {
-      r.stPort.title = '配置端口 :' + configuredPort(app) +
-        ' 未监听；实际监听：' + effPorts.map(port => ':' + port).join('、');
+      setAttr(r.stPort, 'title', '配置端口 :' + configuredPort(app) +
+        ' 未监听；实际监听：' + effPorts.map(port => ':' + port).join('、'));
     } else if (openable) {
-      r.stPort.title = '打开 ' + localServiceUrl(app, effPort) +
-        (effPorts.length > 1 ? '（全部: ' + effPorts.join(', ') + '）' : '');
+      setAttr(r.stPort, 'title', '打开 ' + localServiceUrl(app, effPort) +
+        (effPorts.length > 1 ? '（全部: ' + effPorts.join(', ') + '）' : ''));
     } else {
-      r.stPort.title = '端口 ' + effPort;
+      setAttr(r.stPort, 'title', '端口 ' + effPort);
     }
-    r.stPort.setAttribute('aria-label', diagnostic
+    setAttr(r.stPort, 'aria-label', diagnostic
       ? '诊断 ' + (app.name || '应用') + ' 的端口 ' + effPort
       : openable
         ? '打开 ' + (app.name || '应用') + '，' +
           (portMismatch ? '实际端口 ' : '端口 ') + effPort
         : (app.name || '应用') + ' 的端口 ' + effPort);
   } else {
-    r.stPort.hidden = true;
+    setHidden(r.stPort, true);
     r.stPort._sig = '';
     r.stPort.removeAttribute('aria-label');
   }
   if (app.running) {
-    r.stUp.hidden = false;
+    setHidden(r.stUp, false);
     setText(r.stUp, isTask ? fmtDuration(app.uptimeSec) : fmtUptime(app.uptimeSec));
   } else {
-    r.stUp.hidden = true;
+    setHidden(r.stUp, true);
     setText(r.stUp, '');
   }
   const elevatedGate = elevatedControlGate(app, lifecycle);
@@ -559,23 +558,23 @@ function updateAppCard(card, app) {
         : primaryState === 'unavailable' ? '控制不可用'
         : app.running ? (isTask ? '中止' : '停止')
           : (isTask ? '运行' : '启动');
-  r.primary.setAttribute('aria-label', primaryVerb + ' ' + appName);
-  r.open.setAttribute('aria-label', '打开 ' + appName + ' 的页面');
-  r.open.title = pageOpenable ? '打开 ' + pageUrl : '打开页面';
-  r.copy.title = '复制 ' + pageUrl;
-  r.copy.setAttribute('aria-label', '复制 ' + appName + ' 的链接');
-  r.logs.setAttribute('aria-label', (taskFailed ? '查看失败日志：' : '查看日志：') + appName);
-  r.diag.setAttribute('aria-label',
+  setAttr(r.primary, 'aria-label', primaryVerb + ' ' + appName);
+  setAttr(r.open, 'aria-label', '打开 ' + appName + ' 的页面');
+  setAttr(r.open, 'title', pageOpenable ? '打开 ' + pageUrl : '打开页面');
+  setAttr(r.copy, 'title', '复制 ' + pageUrl);
+  setAttr(r.copy, 'aria-label', '复制 ' + appName + ' 的链接');
+  setAttr(r.logs, 'aria-label', (taskFailed ? '查看失败日志：' : '查看日志：') + appName);
+  setAttr(r.diag, 'aria-label',
     (isTask ? '配置与运行诊断：' : '配置与启动诊断：') + appName);
-  r.restart.setAttribute('aria-label', '重启 ' + appName);
-  r.keepAlive.setAttribute('aria-label',
+  setAttr(r.restart, 'aria-label', '重启 ' + appName);
+  setAttr(r.keepAlive, 'aria-label',
     (app.keepAlive ? '关闭保活 ' : '开启保活 ') + appName);
   const scheduledEnabled = !!(app.scheduledTask && app.scheduledTask.enabled);
   const scheduleVerb = scheduledEnabled ? '禁用' : '启用';
-  r.schedule.setAttribute('aria-label', scheduleVerb + '计划任务 ' + appName);
-  r.edit.setAttribute('aria-label', '编辑 ' + appName);
-  r.del.setAttribute('aria-label', '删除 ' + appName);
-  card.setAttribute('aria-label', appName + '，' + stTxt);
+  setAttr(r.schedule, 'aria-label', scheduleVerb + '计划任务 ' + appName);
+  setAttr(r.edit, 'aria-label', '编辑 ' + appName);
+  setAttr(r.del, 'aria-label', '删除 ' + appName);
+  setAttr(card, 'aria-label', appName + '，' + stTxt);
   const canLaunch = hasCapability(
     isElevated ? 'launch_elevated' : isDocker ? 'control_docker'
       : isScheduled ? 'run_scheduled_tasks' : 'launch_managed'
@@ -588,49 +587,49 @@ function updateAppCard(card, app) {
     && hasCapability('manage_elevation_broker');
   const canToggle = canBrokerAccess ? true : lifecycle.canManage ? canStop
     : lifecycle.canStart ? canLaunch : false;
-  r.restart.hidden = isScheduled || isDocker || isElevated || !lifecycle.canManage
-    || kind !== 'service' || !canStop || !canLaunch;
-  r.keepAlive.hidden = !app.keepAliveAvailable;
-  r.keepAlive.disabled = !!lifecycle.busy;
+  setHidden(r.restart, isScheduled || isDocker || isElevated || !lifecycle.canManage
+    || kind !== 'service' || !canStop || !canLaunch);
+  setHidden(r.keepAlive, !app.keepAliveAvailable);
+  setDisabled(r.keepAlive, !!lifecycle.busy);
   r.keepAlive.classList.toggle('active', !!app.keepAlive);
   const keepAliveNeedsUnlock = !!app.keepAliveRequiresElevation
     && !app.keepAliveAuthorized;
-  r.keepAlive.title = app.keepAlive
+  setAttr(r.keepAlive, 'title', app.keepAlive
     ? (app.desiredRunning ? '关闭保活' : '关闭已暂停的保活')
     : keepAliveNeedsUnlock ? '输入管理员密码后开启保活'
-      : '服务或程序退出后自动重启';
-  r.schedule.hidden = !isScheduled || scheduledState === 'missing';
-  r.schedule.disabled = !app.scheduledTaskControlAvailable
-    || !hasCapability('toggle_scheduled_tasks');
-  r.schedule.title = r.schedule.disabled
-    ? '当前计划任务不可修改' : scheduleVerb + '计划任务';
+      : '服务或程序退出后自动重启');
+  setHidden(r.schedule, !isScheduled || scheduledState === 'missing');
+  setDisabled(r.schedule, !app.scheduledTaskControlAvailable
+    || !hasCapability('toggle_scheduled_tasks'));
+  setAttr(r.schedule, 'title', r.schedule.disabled
+    ? '当前计划任务不可修改' : scheduleVerb + '计划任务');
   r.schedule.classList.toggle('active', isScheduled && scheduledEnabled);
-  r.del.disabled = !lifecycle.canDelete
-    || (!isScheduled && !isDocker && !isElevated && lifecycle.canManage && !canStop);
-  r.del.title = r.del.disabled ? platformPresentation().lifecycleNotice : '删除';
+  setDisabled(r.del, !lifecycle.canDelete
+    || (!isScheduled && !isDocker && !isElevated && lifecycle.canManage && !canStop));
+  setAttr(r.del, 'title', r.del.disabled ? platformPresentation().lifecycleNotice : '删除');
   const blocked = !canToggle || (!needsBrokerAccess && !app.running &&
     (!!app.portConflict || !!app.portOccupied || !!healthIssue || platformBlocked));
-  r.primary.disabled = blocked;
+  setDisabled(r.primary, blocked);
   const compatibilityReason = compatibility && Array.isArray(compatibility.reasons)
     ? compatibility.reasons.map(reason => reason && reason.message).filter(Boolean).join('；')
     : '';
   const runtimeIssue = app.runtimeIssue && (app.runtimeIssue.message || app.runtimeIssue.detail);
-  r.primary.title = !canToggle ? runtimeIssue || platformPresentation().lifecycleNotice
+  setAttr(r.primary, 'title', !canToggle ? runtimeIssue || platformPresentation().lifecycleNotice
     : app.portConflict
     ? '端口配置重复，请先编辑其中一项'
     : app.portOccupied ? '端口已被其他进程占用；可打开端口诊断或修改当前卡片端口'
       : healthIssue ? healthIssue.detail || healthIssue.title
-        : platformBlocked ? compatibilityReason || '请先完成当前平台兼容性复核' : '';
+        : platformBlocked ? compatibilityReason || '请先完成当前平台兼容性复核' : '');
   const launchFailed = !app.running && !!app.lastExit
     && (isTask ? taskStatus === 'failed' : app.lastExit.code !== 0);
   card.classList.toggle('running', !!app.running);
   card.classList.toggle('has-error', !!app.portConflict || !!app.portOccupied
     || portMismatch || launchFailed || !!healthIssue || lifecycle.uncertain);
-  r.diag.hidden = !launchFailed && !healthIssue && !lifecycle.uncertain;
+  setHidden(r.diag, !launchFailed && !healthIssue && !lifecycle.uncertain);
   updateCardGlow(card, app);
   r.logs.classList.toggle('attention', taskFailed);
-  r.logs.title = taskFailed ? '查看失败日志' : '日志';
-  maybeFetchFavicon(card, app);
+  setAttr(r.logs, 'title', taskFailed ? '查看失败日志' : '日志');
+  maybeFetchFavicon(card, app, effPort);
 }
 
 async function toggleKeepAlive(app, button) {
@@ -1549,18 +1548,10 @@ export function renderLaunchpad(apps, firstRender) {
   const svcs = apps.filter(a => (a.kind || 'service') === 'service');
   const tasks = apps.filter(a => a.kind === 'task');
   const programs = apps.filter(a => a.kind === 'program');
-  const addSvc = $('#addSvcCard');
-  const addTask = $('#addTaskCard');
-  const addProgram = $('#addProgramCard');
-  addSvc.remove();
-  addTask.remove();
-  addProgram.remove();
+  /* 无 key 的添加按钮始终是尾锚点，直接在其前对账可保留键盘焦点。 */
   reconcile(svcGrid, svcs, a => a.id, createAppCard, updateAppCard, firstRender);
-  svcGrid.append(addSvc);
   reconcile(taskGrid, tasks, a => a.id, createAppCard, updateAppCard, firstRender);
-  taskGrid.append(addTask);
   reconcile(programGrid, programs, a => a.id, createAppCard, updateAppCard, firstRender);
-  programGrid.append(addProgram);
   renderLpKpi(apps, svcs, tasks);
   latestSvcs = svcs;
   latestTasks = tasks;
@@ -1574,12 +1565,12 @@ export function renderLaunchpad(apps, firstRender) {
 function syncSvcFilterUI() {
   renderFilterChips($('#svcFilter'), SVC_FILTERS, latestSvcs, svcFilter, matchSvcFilter,
     f => { svcFilter = f; syncSvcFilterUI(); });
-  applyGridFilter(svcGrid, latestSvcs, matchSvcFilter, svcFilter);
+  filterRows(svcGrid, latestSvcs, app => app.id, svcFilter, matchSvcFilter);
 }
 function syncTaskFilterUI() {
   renderFilterChips($('#taskFilter'), TASK_FILTERS, latestTasks, taskFilter, matchTaskFilter,
     f => { taskFilter = f; syncTaskFilterUI(); });
-  applyGridFilter(taskGrid, latestTasks, matchTaskFilter, taskFilter);
+  filterRows(taskGrid, latestTasks, app => app.id, taskFilter, matchTaskFilter);
 }
 
 /* ---------------- 启动台 KPI ---------------- */
@@ -1677,14 +1668,5 @@ function renderFilterChips(row, defs, apps, active, match, onPick) {
     const item = row._btns.get(key);
     item.btn.classList.toggle('active', key === active);
     setText(item.count, String(apps.filter(a => match(a, key)).length));
-  }
-}
-
-function applyGridFilter(grid, apps, match, filter) {
-  if (!grid) return;
-  const byId = new Map(apps.map(a => [a.id, a]));
-  for (const card of grid.querySelectorAll('.app-card[data-key]')) {
-    const app = byId.get(card.dataset.key);
-    card.hidden = app ? !match(app, filter) : false;
   }
 }

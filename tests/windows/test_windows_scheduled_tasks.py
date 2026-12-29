@@ -564,7 +564,7 @@ class WindowsHealthTests(unittest.TestCase):
                     "migratedFromSchema": None,
                     "issues": [],
                 },
-                snapshot=lambda: {"schemaVersion": server.CURRENT_SCHEMA_VERSION},
+                schema_version=server.CURRENT_SCHEMA_VERSION,
             )
 
             with mock.patch.object(server, "PLATFORM", platform), \

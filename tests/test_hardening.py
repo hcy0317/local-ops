@@ -430,16 +430,15 @@ class DeliveryMetadataTests(unittest.TestCase):
     def test_health_is_lightweight_and_reports_runtime_metadata(self):
         icons = os.path.join(self.h.tmp.name, "icons")
         logs = os.path.join(self.h.tmp.name, "logs")
-        os.chmod(self.h.tmp.name, 0o700)
-        os.mkdir(icons, 0o700)
-        os.mkdir(logs, 0o700)
-        os.chmod(icons, 0o700)
-        os.chmod(logs, 0o700)
+        for path in (self.h.tmp.name, icons, logs):
+            server._ensure_private_dir(path)
         with mock.patch.object(server, "DATA_DIR", self.h.tmp.name), \
                 mock.patch.object(server, "ICONS_DIR", icons), \
                 mock.patch.object(server, "LOGS_DIR", logs), \
                 mock.patch.object(server, "CONFIG_PATH", self.h.config_path), \
-                mock.patch.object(server, "build_services") as services:
+                mock.patch.object(server, "build_services") as services, \
+                mock.patch.object(server, "scan_listeners") as scan, \
+                mock.patch.object(self.h.cfg, "snapshot", wraps=self.h.cfg.snapshot) as snapshot:
             status, body, _ = self.h.request("GET", "/api/health")
 
         self.assertEqual(status, 200)
@@ -449,6 +448,8 @@ class DeliveryMetadataTests(unittest.TestCase):
         self.assertEqual(body["schemaVersion"],
                          server.CURRENT_SCHEMA_VERSION)
         services.assert_not_called()
+        scan.assert_not_called()
+        snapshot.assert_not_called()
 
     def test_root_favicon_serves_the_unified_brand_asset(self):
         status, body, headers = self.h.request("GET", "/favicon.ico")

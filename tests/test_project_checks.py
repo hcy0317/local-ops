@@ -1,8 +1,9 @@
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools import check_project
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,6 +54,25 @@ class JavaScriptBindingCheckTests(unittest.TestCase):
     def test_project_modules_have_no_unbound_core_calls(self):
         detail = check_project.check_javascript_bindings()
         self.assertIn("公共可调用导出", detail)
+
+    def test_dom_imports_are_checked_in_core_and_other_modules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            static = root / "static"
+            js = static / "js"
+            js.mkdir(parents=True)
+            (js / "dom.js").write_text(
+                "export function setText() {}\nexport function el() {}", encoding="utf-8")
+            (js / "core.js").write_text(
+                "export function icon() { return el('span'); }", encoding="utf-8")
+            (static / "app.js").write_text("setText(node, 'ready');", encoding="utf-8")
+            with (
+                mock.patch.multiple(check_project, ROOT=root, STATIC=static),
+                self.assertRaises(check_project.CheckError) as caught,
+            ):
+                check_project.check_javascript_bindings()
+            self.assertIn("core.js 缺少绑定: el", str(caught.exception))
+            self.assertIn("app.js 缺少绑定: setText", str(caught.exception))
 
 
 class ProjectCheckScopeTests(unittest.TestCase):

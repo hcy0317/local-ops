@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import json
 import ntpath
 import os
@@ -28,6 +29,22 @@ class DockerSnapshot:
     containers: tuple[dict[str, object], ...] = ()
     projects: tuple[dict[str, object], ...] = ()
     issues: tuple[PlatformIssue, ...] = ()
+
+    @cached_property
+    def _containers_by_id(self):
+        return {row["id"]: row for row in self.containers
+                if isinstance(row, dict) and row.get("id")}
+
+    @cached_property
+    def _projects_by_name(self):
+        return {row["projectName"]: row for row in self.projects
+                if isinstance(row, dict) and row.get("projectName")}
+
+    def display_row(self, resource):
+        """Index each immutable discovery result once. Never used for control."""
+        if resource.get("kind") == "container":
+            return self._containers_by_id.get(resource.get("containerId"))
+        return self._projects_by_name.get(resource.get("projectName"))
 
 
 @dataclass(frozen=True)

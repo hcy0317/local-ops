@@ -52,3 +52,101 @@ export function streamIsLive({
 } = {}) {
   return !!available && readyState !== 2 && opened === true && !silent;
 }
+
+/* 连接、版本和计时器归同一个订阅所有。UI 只负责应用快照及接管轮询。 */
+export function createStateStream({ onState, onFirstState, onOpen, onUnavailable }, host = globalThis) {
+  let source = null;
+  let opened = false;
+  let lastActivity = 0;
+  let retryDelay = 0;
+  let retryTimer = null;
+  let silenceTimer = null;
+
+  const silent = () => streamIsSilent({ now: host.Date.now(), lastEventAt: lastActivity });
+  const live = () => streamIsLive({
+    available: !!source, readyState: source?.readyState, opened, silent: silent(),
+  });
+
+  function close() {
+    host.clearTimeout(retryTimer);
+    host.clearTimeout(silenceTimer);
+    retryTimer = silenceTimer = null;
+    opened = false;
+    lastActivity = 0;
+    if (!source) return;
+    const previous = source;
+    source = null;
+    previous.onerror = null;
+    try {
+      previous.close();
+    } catch {
+      // 旧连接已解绑，关闭时的异常不能阻断下一次订阅。
+    }
+  }
+
+  function retry(visible) {
+    close();
+    retryDelay = Math.min(retryDelay ? retryDelay * 2 : 5000, 60000);
+    retryTimer = host.setTimeout(() => open(visible), retryDelay);
+    onUnavailable();
+  }
+
+  function open(visible) {
+    close();
+    if (typeof host.EventSource !== 'function') return;
+    try {
+      source = new host.EventSource(stateStreamUrl(visible));
+    } catch {
+      retry(visible);
+      return;
+    }
+    const current = source;
+    let version = 0;
+    lastActivity = host.Date.now();
+    // 正常推送时没有轮询定时器。只在静默期限到达时检查，心跳无需重建定时器。
+    function checkSilence() {
+      if (source !== current) return;
+      if (silent()) {
+        retry(visible);
+        return;
+      }
+      const elapsed = Math.max(0, host.Date.now() - lastActivity);
+      silenceTimer = host.setTimeout(checkSilence, Math.max(1, STREAM_SILENCE_MS + 1 - elapsed));
+    }
+    if (visible) checkSilence();
+    current.addEventListener('open', () => {
+      if (source !== current) return;
+      // EventSource 自动重连时，服务端可能已重启并将版本归零。
+      version = 0;
+      opened = true;
+      retryDelay = 0;
+      lastActivity = host.Date.now();
+      onOpen();
+    });
+    current.addEventListener('state', event => {
+      if (source !== current) return;
+      const decoded = decodeStateEvent(event.data, event.lastEventId, version);
+      if (!decoded) return;
+      lastActivity = host.Date.now();
+      // 握手和首帧之间，尚未完成的轮询也可能交付快照。
+      if (version === 0) onFirstState?.();
+      version = decoded.version;
+      onState(decoded.state);
+    });
+    current.addEventListener('heartbeat', () => {
+      if (source === current) lastActivity = host.Date.now();
+    });
+    current.onerror = () => {
+      if (source !== current) return;
+      if (current.readyState === 0) {
+        // 浏览器正在自动重连，握手成功前仍由轮询兜底。
+        opened = false;
+        onUnavailable();
+      } else {
+        retry(visible);
+      }
+    };
+  }
+
+  return { open, close, live };
+}

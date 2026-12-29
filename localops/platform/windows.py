@@ -6,6 +6,7 @@ import base64
 import gc
 import hashlib
 import json
+import math
 import os
 import re
 import socket
@@ -210,10 +211,67 @@ class _WindowsRuntimeContext:
     state: str
 
 
+class _SnapshotParents:
+    """Read one parent table per scan, without trusting it for process identity."""
+
+    def __init__(self) -> None:
+        # On Windows psutil 7.2.2's Process.ppid() takes a system-wide
+        # snapshot on every call. Use the same bulk reader as its children()
+        # implementation when available, keeping the public API as fallback.
+        self._read = getattr(psutil, "_ppid_map", None)
+        self._table: Mapping[int, int] | None = None
+
+    def ppid(self, process: psutil.Process) -> int:
+        if callable(self._read):
+            read, self._read = self._read, None
+            try:
+                table = read()
+            except (AttributeError, NotImplementedError, OSError, TypeError, psutil.Error):
+                table = None
+            if isinstance(table, Mapping):
+                self._table = table
+        if self._table is None:
+            return int(process.ppid())
+        parent = self._table.get(process.pid)
+        # Process.ppid() normally checks for PID reuse. Keep that safeguard
+        # when reading the table directly, including for process_iter objects.
+        if parent is None or not process.is_running():
+            raise psutil.NoSuchProcess(process.pid)
+        return int(parent)
+
+
 def _issue(
     component: str, code: str, message: str, *, degrades: bool = True,
 ) -> PlatformIssue:
     return PlatformIssue(component, code, message, degrades=degrades)
+
+
+class _KeywordGroup:
+    """One independent result and visibility status from a WMI candidate set."""
+
+    def __init__(self, keywords: Sequence[str]):
+        self.keywords = tuple(dict.fromkeys(
+            value.strip() for value in keywords
+            if isinstance(value, str) and value.strip()
+        ))
+        self._lowered = tuple(value.casefold() for value in self.keywords)
+        self.processes: dict[int, dict[str, object]] = {}
+        self.access_denied = False
+        self.failure: PlatformIssue | None = None
+
+    def matches(self, text: str) -> bool:
+        return self.failure is None and any(value in text for value in self._lowered)
+
+    def snapshot(self) -> ProcessSnapshot:
+        if self.failure is not None:
+            return ProcessSnapshot(ScanStatus.FAILED, issues=(self.failure,))
+        if self.access_denied:
+            return ProcessSnapshot(ScanStatus.PARTIAL, self.processes, (
+                _issue("processes", "access_denied",
+                       "one or more matching Windows processes were not readable",
+                       degrades=False),
+            ))
+        return ProcessSnapshot(ScanStatus.OK, self.processes)
 
 
 def _runner_process_settings() -> tuple[str, dict[str, str] | None]:
@@ -602,8 +660,29 @@ class WindowsPlatform:
             self._cpu_samples[pid] = (created, sampled_at, total, percent)
             return percent
 
+    def _process_metrics(
+        self, pid: int, info: Mapping[str, object], now: float, sampled_at: float,
+    ) -> dict[str, object]:
+        raw_created = info.get("create_time")
+        created = float(raw_created or 0.0)
+        return {
+            "createTime": created,
+            "etime": max(0, int(now - (created or now))),
+            "cpu": self._sample_cpu_percent(pid, raw_created, info.get("cpu_times"), sampled_at),
+            "mem": float(info.get("memory_percent") or 0.0),
+        }
+
     def process_snapshot(
         self, pids: set[int] | None = None, *, with_owner: bool = True,
+    ) -> ProcessSnapshot:
+        return self._process_snapshot(pids, with_owner=with_owner, parents=_SnapshotParents())
+
+    def display_processes(self, pids: set[int]) -> ProcessSnapshot:
+        """Read current-user display details. Origin has its own parent scan."""
+        return self._process_snapshot(pids, with_owner=True, parents=None)
+
+    def _process_snapshot(
+        self, pids: set[int] | None, *, with_owner: bool, parents: _SnapshotParents | None,
     ) -> ProcessSnapshot:
         issues: list[PlatformIssue] = []
         processes: dict[int, dict[str, object]] = {}
@@ -639,25 +718,23 @@ class WindowsPlatform:
                     if owner != self._sid:
                         continue
                 info = process.as_dict(
-                    attrs=("pid", "name", "exe", "cmdline", "cpu_times",
-                           "memory_percent", "create_time", "ppid"),
+                    attrs=("name", "exe", "cmdline", "cpu_times",
+                           "memory_percent", "create_time"),
                     ad_value=None,
                 )
+                parent = parents.ppid(process) if parents is not None else None
+                if parents is None and not process.is_running():
+                    continue
                 command = info.get("cmdline") or []
-                cpu = self._sample_cpu_percent(
-                    pid, info.get("create_time"), info.get("cpu_times"), sampled_at,
-                )
                 processes[pid] = {
                     "owner": owner,
                     "uid": None,
-                    "createTime": float(info.get("create_time") or 0.0),
-                    "etime": max(0, int(now - (info.get("create_time") or now))),
-                    "cpu": cpu,
-                    "mem": float(info.get("memory_percent") or 0.0),
+                    **self._process_metrics(pid, info, now, sampled_at),
                     "comm": info.get("exe") or info.get("name") or "",
                     "args": subprocess.list2cmdline(command) if command else "",
-                    "ppid": int(info.get("ppid") or 0),
                 }
+                if parent is not None:
+                    processes[pid]["ppid"] = parent
             except psutil.NoSuchProcess:
                 continue
             except psutil.AccessDenied:
@@ -702,7 +779,7 @@ class WindowsPlatform:
         if not clauses:
             return []
         query = (
-            "SELECT ProcessId, Name, CommandLine, SessionId "
+            "SELECT ProcessId, ParentProcessId, Name, CommandLine, SessionId "
             "FROM Win32_Process WHERE "
             + " OR ".join(clauses)
         )
@@ -714,9 +791,17 @@ class WindowsPlatform:
             rows = services.ExecQuery(query)
             result = []
             for item in rows:
+                # Parent information is advisory. Keep a readable match even if
+                # the provider withheld this optional field.
+                try:
+                    parent = int(item.ParentProcessId or 0)
+                except (AttributeError, TypeError, ValueError, pywintypes.error,
+                        pythoncom.com_error):
+                    parent = 0
                 try:
                     result.append({
                         "pid": int(item.ProcessId),
+                        "ppid": parent,
                         "name": str(item.Name or ""),
                         "command_line": str(item.CommandLine or ""),
                         "session_id": int(item.SessionId),
@@ -730,38 +815,60 @@ class WindowsPlatform:
             pythoncom.CoUninitialize()
 
     def processes_matching_keywords(self, keywords: list[str]) -> ProcessSnapshot:
-        normalized = tuple(dict.fromkeys(
-            value.strip() for value in keywords
-            if isinstance(value, str) and value.strip()
-        ))
-        if not normalized:
-            return ProcessSnapshot(ScanStatus.OK)
+        group = _KeywordGroup(keywords)
+        if not group.keywords:
+            return group.snapshot()
         try:
-            candidates = self._query_process_keyword_rows(normalized)
+            candidates = self._query_process_keyword_rows(group.keywords)
         except (OSError, pywintypes.error, pythoncom.com_error) as exc:
             return ProcessSnapshot(ScanStatus.FAILED, issues=(
                 _issue("processes", "wmi_query_failed", str(exc)),
             ))
+        self._sample_keyword_rows(candidates, (group,))
+        return group.snapshot()
 
-        lowered = tuple(value.casefold() for value in normalized)
-        processes: dict[int, dict[str, object]] = {}
-        access_denied = False
+    def processes_matching_groups(
+        self, watched_keywords: list[str], program_names: list[str],
+    ) -> tuple[ProcessSnapshot, ProcessSnapshot]:
+        """Share one native lookup when watches and favorites both need WMI."""
+        watched = _KeywordGroup(watched_keywords)
+        programs = _KeywordGroup(program_names)
+        if watched.keywords and programs.keywords:
+            combined = tuple(dict.fromkeys(watched.keywords + programs.keywords))
+            try:
+                candidates = self._query_process_keyword_rows(combined)
+            except (OSError, pywintypes.error, pythoncom.com_error):
+                # A combined WQL expression may exceed the provider's limits.
+                # Retry each scope so one failed query cannot erase the other.
+                pass
+            else:
+                self._sample_keyword_rows(candidates, (watched, programs))
+                return watched.snapshot(), programs.snapshot()
+        return (self.processes_matching_keywords(watched_keywords),
+                self.processes_matching_keywords(program_names))
+
+    def _sample_keyword_rows(
+        self, candidates: list[dict[str, object]], groups: tuple[_KeywordGroup, ...],
+    ) -> None:
         now = time.time()
         sampled_at = time.perf_counter()
         current_session_id = win32ts.ProcessIdToSessionId(self.self_pid)
         for row in candidates:
+            # WMI Name may differ from the resolved executable reported by
+            # psutil. Decide membership before reading the owner or details.
+            command_line = str(row.get("command_line") or "")
+            name = str(row.get("name") or "")
+            haystack = (name + "\0" + command_line).casefold()
+            matched = [group for group in groups if group.matches(haystack)]
+            if not matched:
+                continue
             pid = 0
-            command_line = ""
-            name = ""
             session_id = -1
             owner = None
             try:
                 pid = int(row.get("pid") or 0)
-                command_line = str(row.get("command_line") or "")
-                name = str(row.get("name") or "")
                 session_id = int(row.get("session_id") or 0)
-                haystack = (name + "\0" + command_line).casefold()
-                if pid <= 0 or not any(value in haystack for value in lowered):
+                if pid <= 0:
                     continue
                 owner = self._process_owner_sid(pid)
                 if owner != self._sid and session_id != current_session_id:
@@ -769,60 +876,112 @@ class WindowsPlatform:
                 process = psutil.Process(pid)
                 info = process.as_dict(
                     attrs=("name", "exe", "cpu_times", "memory_percent",
-                           "create_time", "ppid"),
+                           "create_time"),
                     ad_value=None,
                 )
-                cpu = self._sample_cpu_percent(
-                    pid, info.get("create_time"), info.get("cpu_times"), sampled_at,
-                )
-                processes[pid] = {
+                # WMI already supplied the parent. Preserve Process.ppid()'s
+                # independent check for an exit or PID reuse during sampling.
+                if not process.is_running():
+                    continue
+                record = {
                     "owner": owner,
                     "uid": None,
-                    "createTime": float(info.get("create_time") or 0.0),
-                    "etime": max(0, int(now - (info.get("create_time") or now))),
-                    "cpu": cpu,
-                    "mem": float(info.get("memory_percent") or 0.0),
+                    **self._process_metrics(pid, info, now, sampled_at),
                     "comm": info.get("exe") or info.get("name") or name,
                     "args": command_line,
-                    "ppid": int(info.get("ppid") or 0),
+                    "ppid": int(row.get("ppid") or 0),
                     "sessionId": session_id,
                     "restricted": owner != self._sid,
                 }
             except psutil.NoSuchProcess:
                 continue
             except (psutil.AccessDenied, pywintypes.error, OSError):
-                access_denied = True
-                if pid > 0 and session_id == current_session_id and name:
-                    processes[pid] = {
-                        "owner": owner,
-                        "uid": None,
-                        "createTime": None,
-                        "etime": None,
-                        "cpu": 0.0,
-                        "mem": 0.0,
-                        "comm": name,
-                        "args": command_line,
-                        "ppid": 0,
-                        "sessionId": session_id,
-                        "restricted": True,
-                    }
-                continue
+                for group in matched:
+                    group.access_denied = True
+                if pid <= 0 or session_id != current_session_id or not name:
+                    continue
+                record = {
+                    "owner": owner,
+                    "uid": None,
+                    "createTime": None,
+                    "etime": None,
+                    "cpu": 0.0,
+                    "mem": 0.0,
+                    "comm": name,
+                    "args": command_line,
+                    "ppid": 0,
+                    "sessionId": session_id,
+                    "restricted": True,
+                }
             except (TypeError, ValueError) as exc:
-                return ProcessSnapshot(ScanStatus.FAILED, issues=(
-                    _issue("processes", "snapshot_error", str(exc)),
-                ))
-        issues = (() if not access_denied else (
-            _issue(
-                "processes", "access_denied",
-                "one or more matching Windows processes were not readable",
-                degrades=False,
-            ),
-        ))
-        return ProcessSnapshot(
-            ScanStatus.PARTIAL if issues else ScanStatus.OK,
-            processes,
-            issues,
-        )
+                for group in matched:
+                    group.failure = _issue("processes", "snapshot_error", str(exc))
+                continue
+            for index, group in enumerate(matched):
+                group.processes[pid] = record if not index else dict(record)
+
+    def processes_matching_executables(self, names: Sequence[str]) -> ProcessSnapshot:
+        """Display-only lookup for favorites with no command-line arguments.
+
+        WTS supplies candidate names, never proof of ownership or absence.
+        Preserve WMI's restricted-process and alias handling on any ambiguity.
+        """
+        if not names:
+            return ProcessSnapshot(ScanStatus.OK)
+        try:
+            snapshot = self._verified_executable_candidates(names)
+        except (AttributeError, OSError, TypeError, ValueError, pywintypes.error, psutil.Error):
+            snapshot = None
+        if snapshot is None:
+            return self.processes_matching_keywords(list(names))
+        return snapshot
+
+    def _verified_executable_candidates(
+        self, names: Sequence[str],
+    ) -> ProcessSnapshot | None:
+        requested = {os.path.normcase(name) for name in names}
+        session = win32ts.ProcessIdToSessionId(self.self_pid)
+        before = set(psutil.pids())
+        if self.self_pid not in before:
+            return None
+        listed: set[int] = set()
+        matches: dict[int, str] = {}
+        for session_id, pid, name, _ in win32ts.WTSEnumerateProcesses():
+            if pid in listed:
+                return None
+            listed.add(pid)
+            if pid == 0:
+                continue
+            if not name or "~" in name or os.path.basename(name) != name:
+                return None
+            key = os.path.normcase(name)
+            if key in requested:
+                if session_id != session:
+                    return None
+                matches[pid] = key
+
+        # A Limited token may see only a subset of sessions. Ignore unrelated
+        # PIDs that exited during enumeration, but never trust an incomplete list.
+        missing = before - listed
+        if (self.self_pid not in listed or set(matches.values()) != requested
+                or (missing and not missing.isdisjoint(psutil.pids()))):
+            return None
+        details = self.display_processes(set(matches))
+        if (details.status is not ScanStatus.OK or details.issues
+                or details.processes.keys() != matches.keys()):
+            return None
+        processes = {}
+        for pid, info in details.processes.items():
+            executable = info.get("comm")
+            created = info.get("createTime")
+            if (info.get("owner") != self._sid or info.get("restricted")
+                    or not isinstance(executable, str) or not os.path.isabs(executable)
+                    or os.path.normcase(os.path.basename(executable)) != matches[pid]
+                    or not isinstance(created, float) or not math.isfinite(created) or created <= 0
+                    or win32ts.ProcessIdToSessionId(pid) != session):
+                return None
+            processes[pid] = {**info, "sessionId": session, "restricted": False}
+        return ProcessSnapshot(ScanStatus.OK, processes)
 
     def process_cwds(self, pids: set[int]) -> CwdSnapshot:
         cwds: dict[int, str | None] = {}
@@ -851,15 +1010,14 @@ class WindowsPlatform:
 
     def process_parents(self, pids: set[int] | None = None) -> ProcessSnapshot:
         parents: dict[int, dict[str, object]] = {}
+        lookup = _SnapshotParents()
         access_denied = False
         try:
             if pids is None:
-                candidates = psutil.process_iter(attrs=("pid", "ppid"))
-                for process in candidates:
+                for process in psutil.process_iter():
                     try:
-                        info = process.info
-                        parents[int(info["pid"])] = {
-                            "ppid": int(info.get("ppid") or 0),
+                        parents[int(process.pid)] = {
+                            "ppid": lookup.ppid(process),
                             "args": "",
                         }
                     except psutil.NoSuchProcess:
@@ -867,13 +1025,15 @@ class WindowsPlatform:
                     except psutil.AccessDenied:
                         access_denied = True
             else:
-                pending = list(int(pid) for pid in pids)
+                pending = [int(pid) for pid in pids]
+                seen: set[int] = set()
                 while pending:
                     pid = pending.pop()
-                    if pid <= 0 or pid in parents:
+                    if pid <= 0 or pid in seen:
                         continue
+                    seen.add(pid)
                     try:
-                        parent = int(psutil.Process(pid).ppid())
+                        parent = lookup.ppid(psutil.Process(pid))
                     except psutil.NoSuchProcess:
                         continue
                     except (psutil.AccessDenied, OSError):

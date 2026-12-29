@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 from localops.state_events import StateBroadcaster
 
@@ -51,6 +52,95 @@ class StateBroadcasterTests(unittest.TestCase):
 
         self.assertEqual(builder.calls, 0)
         self.assertEqual(self.broadcaster.version(), 0)
+
+    def test_background_and_final_disconnect_only_reschedule_the_timer(self):
+        builder = CountingBuilder()
+        broadcaster = StateBroadcaster(
+            build=builder, visible_interval=30, hidden_interval=60,
+        )
+        self.addCleanup(broadcaster.close)
+        visible, hidden, idle = (threading.Event() for _ in range(3))
+        wait = broadcaster._cond.wait
+
+        def observe_wait(timeout=None):
+            # Synchronize on the poller's waits, independently of CPU speed.
+            if threading.current_thread() is broadcaster._thread:
+                if timeout is None:
+                    idle.set()
+                elif timeout > 30:
+                    hidden.set()
+                else:
+                    visible.set()
+            return wait(timeout)
+
+        with mock.patch.object(broadcaster._cond, "wait", observe_wait):
+            subscription = broadcaster.subscribe()
+            self.assertTrue(visible.wait(2))
+            subscription.set_visible(False)
+            self.assertTrue(hidden.wait(2))
+            subscription.close()
+            self.assertTrue(idle.wait(2))
+            self.assertEqual(builder.calls, 1)
+
+    def test_notify_during_build_waits_for_post_write_snapshot(self):
+        entered, resume, retry, finish = (threading.Event() for _ in range(4))
+        calls = []
+
+        def build():
+            calls.append(1)
+            if len(calls) == 2:
+                entered.set()
+                resume.wait(3)
+                return {"value": "pre-write"}
+            if len(calls) == 3:
+                retry.set()
+                finish.wait(3)
+            return {"value": "current"}
+
+        broadcaster = StateBroadcaster(build=build, visible_interval=30)
+        self.addCleanup(broadcaster.close)
+        self.addCleanup(finish.set)
+        self.addCleanup(resume.set)
+        subscription = broadcaster.subscribe()
+        self.assertEqual(broadcaster.wait(subscription, 2), (1, {"value": "current"}))
+        broadcaster.subscribe()
+        self.assertTrue(entered.wait(2))
+        broadcaster.notify()
+        resume.set()
+        self.assertTrue(retry.wait(2))
+        self.assertIsNone(broadcaster.wait(subscription, 0))
+        finish.set()
+        self.assertEqual(broadcaster.wait(subscription, 2), (2, {"value": "current"}))
+
+    def test_rebind_isolates_subscribers_and_in_flight_snapshots(self):
+        entered, resume, retry, finish = (threading.Event() for _ in range(4))
+
+        def old():
+            entered.set()
+            resume.wait(3)
+            return {"server": "old"}
+
+        def new():
+            retry.set()
+            finish.wait(3)
+            return {"server": "new"}
+
+        self.addCleanup(finish.set)
+        self.addCleanup(resume.set)
+        old_binding = self.broadcaster.bind(old)
+        previous = self.broadcaster.subscribe(binding=old_binding)
+        self.assertTrue(entered.wait(2))
+        new_binding = self.broadcaster.bind(new)
+        delayed = self.broadcaster.subscribe(binding=old_binding)
+        self.assertTrue(delayed.closed)
+        current = self.broadcaster.subscribe(binding=new_binding)
+        resume.set()
+        self.assertTrue(retry.wait(2))
+        self.assertIsNone(self.broadcaster.wait(current, 0))
+        finish.set()
+        self.assertEqual(self.broadcaster.wait(current, 2), (1, {"server": "new"}))
+        self.assertTrue(previous.closed)
+        self.assertIsNone(self.broadcaster.wait(previous, 0))
 
     def test_subscribe_builds_immediately_and_notify_publishes_changes(self):
         builder = CountingBuilder()
@@ -133,7 +223,8 @@ class StateBroadcasterTests(unittest.TestCase):
         wait_for_version(self.broadcaster, subscription, 1)
 
         signal["value"] = "backoff"
-        self.broadcaster.notify()
+        # A plain recalibration must detect this without a forced publish.
+        self.broadcaster.subscribe()
         version, state = wait_for_version(self.broadcaster, subscription, 2)
 
         self.assertEqual(version, 2)

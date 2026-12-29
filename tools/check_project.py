@@ -44,6 +44,9 @@ COMMON_REQUIRED_FILES = (
     "server.py",
     "localops/command_spec.py",
     "localops/config_import.py",
+    "localops/observation_cache.py",
+    "localops/state_events.py",
+    "localops/state_observations.py",
     "localops/platform/contracts.py",
     "localops/platform/loader.py",
     "tools/check_platform_leaks.py",
@@ -59,6 +62,7 @@ COMMON_REQUIRED_FILES = (
     "docs/screenshots/ops-services.jpg",
     "static/index.html",
     "static/app.js",
+    "static/js/dom.js",
     "static/js/lifecycle.js",
     "tests/js/lifecycle.test.mjs",
 )
@@ -416,7 +420,7 @@ def javascript_imported_bindings(source: str) -> set[str]:
 
 
 def find_unbound_shared_calls(source: str, shared_callables: set[str]) -> list[str]:
-    """找出调用了 core 公共函数、但本模块既未导入也未声明的名称。"""
+    """找出调用了公共函数、但本模块既未导入也未声明的名称。"""
     scrubbed = strip_javascript_literals_and_comments(source)
     bound = javascript_imported_bindings(source)
     bound.update(re.findall(
@@ -434,16 +438,16 @@ def find_unbound_shared_calls(source: str, shared_callables: set[str]) -> list[s
 
 def check_javascript_bindings() -> str:
     """捕获语法检查发现不了的公共函数漏导入（例如点击后才触发的 del）。"""
-    core_path = STATIC / "js" / "core.js"
-    require(core_path.is_file(), "static/js/core.js 不存在")
-    shared = javascript_exported_callables(
-        core_path.read_text(encoding="utf-8"))
-    require(bool(shared), "没有识别到 core.js 的公共函数")
+    shared: set[str] = set()
+    for name in ("core.js", "dom.js"):
+        module = STATIC / "js" / name
+        require(module.is_file(), f"static/js/{name} 不存在")
+        exports = javascript_exported_callables(module.read_text(encoding="utf-8"))
+        require(bool(exports), f"没有识别到 {name} 的公共函数")
+        shared.update(exports)
     failures: list[str] = []
     checked = 0
     for path in sorted(STATIC.rglob("*.js")):
-        if path == core_path:
-            continue
         source = path.read_text(encoding="utf-8")
         missing = find_unbound_shared_calls(source, shared)
         if missing:
@@ -633,6 +637,14 @@ def check_common_tests() -> str:
         "tests.contract.test_baseline_golden",
         "tests.contract.test_config_import",
         "tests.contract.test_platform_contract",
+        "tests.contract.test_observation_cache",
+        "tests.contract.test_keepalive_sampling",
+        "tests.contract.test_process_isolation",
+        "tests.contract.test_snapshot_preflight",
+        "tests.contract.test_state_observations",
+        "tests.test_server.StateTests",
+        "tests.test_state_events",
+        "tests.test_state_event_frames",
         "tests.test_frontend",
         "tests.test_project_checks",
         "-v",

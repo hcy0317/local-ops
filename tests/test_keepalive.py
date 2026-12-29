@@ -8,9 +8,10 @@ from unittest import mock
 
 import server
 from localops.docker_resources import DockerSnapshot
-from localops.platform.contracts import PlatformCapabilities, ScanStatus
+from localops.platform.contracts import ManagedInspection, PlatformCapabilities, Principal, ScanStatus
 from localops.platform.fake import FakePlatform
 from tests.test_hardening import HttpHarness
+from tests.windows.test_windows_lifecycle_http import native_identity
 
 
 class FakeClock:
@@ -35,6 +36,69 @@ class FakeConsole:
 
 
 class KeepAliveSupervisorTests(unittest.TestCase):
+    def test_selective_reads_and_fresh_intent_before_launch(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = server.Config(os.path.join(td, "config.json"))
+            cfg.update(lambda data: data["apps"].extend({
+                **server.Config.APP_DEFAULT, "id": f"{i:08x}",
+                "keepAlive": True, "desiredRunning": True,
+                "commandSpec": server.direct_command_spec("fixture", [str(i)]),
+            } for i in range(20)))
+            supervisor = server.KeepAliveSupervisor(FakeConsole(cfg))
+            seen = []
+
+            def observe(app):
+                seen.append(app["id"])
+                app["commandSpec"]["args"].clear()
+                if app["id"] == "00000001":
+                    # The user paused this card and another during observation.
+                    def pause(data):
+                        for row in data["apps"][1:3]:
+                            row["desiredRunning"] = False
+                    cfg.update(pause)
+                    return "stopped", None
+                return "running", None
+
+            with mock.patch.object(cfg, "snapshot", wraps=cfg.snapshot) as snapshot, \
+                    mock.patch.object(supervisor, "_observe", side_effect=observe), \
+                    mock.patch.object(supervisor, "_start_app") as start:
+                self.assertTrue(supervisor.run_once())
+                snapshot.assert_not_called()
+                start.assert_not_called()
+            self.assertEqual(len(seen), 19)
+            self.assertNotIn("00000002", seen)
+            self.assertEqual(cfg.snapshot()["apps"][0]["commandSpec"]["args"], ["0"])
+
+    def test_app_snapshot_tracks_replacement_generation_and_failed_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = server.Config(os.path.join(td, "config.json"))
+            app_id = "deadbeef"
+            cfg.update(lambda data: data["apps"].append({
+                **server.Config.APP_DEFAULT, "id": app_id, "name": "original",
+            }))
+            self.assertEqual(cfg.app_snapshot(app_id)["name"], "original")
+            cfg.mutate_app_if_generation(
+                app_id, None, lambda _data, app: app.update(name="updated"))
+            self.assertEqual(cfg.app_snapshot(app_id)["name"], "updated")
+            with mock.patch.object(cfg, "_write_atomic", side_effect=OSError("disk")), \
+                    self.assertRaises(OSError):
+                cfg.update(lambda data: data["apps"][0].update(name="rolled back"))
+            self.assertEqual(cfg.app_snapshot(app_id)["name"], "updated")
+            self.assertTrue(cfg.replace_if_hash(
+                server.config_hash(cfg.snapshot()), dict(server.Config.DEFAULT)))
+            self.assertIsNone(cfg.app_snapshot(app_id))
+
+    def test_unrelated_malformed_or_duplicate_id_does_not_break_card_lookup(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = server.Config(os.path.join(td, "config.json"))
+            cfg.update(lambda data: data["apps"].extend([
+                {"id": "deadbeef", "name": "first"},
+                {"id": ["bad"]},
+                {"id": "deadbeef", "name": "second"},
+            ]))
+            self.assertEqual(cfg.app_snapshot("deadbeef")["name"], "first")
+            self.assertEqual(cfg.app_snapshot(["bad"]), {"id": ["bad"]})
+
     def test_supervisor_thread_starts_and_stops_without_armed_apps(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = server.Config(os.path.join(td, "config.json"))
@@ -223,6 +287,7 @@ class KeepAliveSupervisorTests(unittest.TestCase):
             ])
             scheduled_start.assert_not_called()
             managed_start.assert_not_called()
+            self.assertNotIn("leaseId", supervisor.status(app["id"]))
 
     def test_armed_docker_service_restarts_only_its_exact_resource(self):
         with tempfile.TemporaryDirectory() as td:
@@ -324,6 +389,7 @@ class KeepAliveSupervisorTests(unittest.TestCase):
 
             observe.assert_not_called()
             elevated_start.assert_not_called()
+            self.assertNotIn("leaseId", supervisor.status(app["id"]))
             self.assertEqual(grant_use.call_args_list, [
                 mock.call(
                     "elevated-grant-0001", "deadbeef", "sha256:" + "b" * 64,
@@ -396,8 +462,9 @@ class KeepAliveSupervisorTests(unittest.TestCase):
                 FakeConsole(cfg), clock=FakeClock(), jitter=lambda _delay: 0.0
             )
             platform = FakePlatform(name="windows")
-            identity = SimpleNamespace(generation_id="old-generation")
-            terminal = object()
+            identity = native_identity()
+            terminal = ManagedInspection(False, True, status="exited", identity=identity)
+            platform.inspection = terminal
 
             def clear_generation(config, current, observed, **_kwargs):
                 self.assertIs(observed, terminal)
@@ -407,11 +474,9 @@ class KeepAliveSupervisorTests(unittest.TestCase):
                 return True, "applied"
 
             with mock.patch.object(server, "PLATFORM", platform), \
+                    mock.patch.object(server, "SELF_PRINCIPAL", Principal(identity.owner)), \
                     mock.patch.object(
                         server, "native_runtime_identity", return_value=identity
-                    ), \
-                    mock.patch.object(
-                        server, "_inspect_windows_terminal", return_value=terminal
                     ), \
                     mock.patch.object(
                         server, "_clear_windows_generation",
@@ -426,6 +491,26 @@ class KeepAliveSupervisorTests(unittest.TestCase):
             clear.assert_called_once()
             start.assert_called_once()
             self.assertIsNone(start.call_args.args[1]["runtimeIdentity"])
+
+    def test_windows_keepalive_reads_one_job_observation_and_rejects_stale_identity(self):
+        identity = native_identity()
+        platform = FakePlatform(name="windows")
+        supervisor = server.KeepAliveSupervisor(mock.Mock())
+        app = {"id": "deadbeef", "runtimeIdentity": {"generationId": identity.generation_id}}
+        with mock.patch.object(server, "PLATFORM", platform), \
+                mock.patch.object(server, "SELF_PRINCIPAL", Principal(identity.owner)), \
+                mock.patch.object(server, "native_runtime_identity", return_value=identity), \
+                mock.patch.object(server, "_clear_windows_generation") as clear:
+            for observed, expected in ((identity, "running"), (native_identity(), "unknown")):
+                platform.calls.clear()
+                platform.inspection = ManagedInspection(
+                    True, True, members=(identity.root_pid,), status="running", identity=observed)
+                self.assertEqual(supervisor._observe(app)[0], expected)
+                self.assertEqual(platform.calls, [("inspect_managed", identity)])
+            platform.inspection = ManagedInspection(
+                False, True, status="exited", identity=native_identity())
+            self.assertEqual(supervisor._observe(app)[0], "unknown")
+            clear.assert_not_called()
 
     def test_duplicate_exact_resources_are_blocked_instead_of_double_started(self):
         with tempfile.TemporaryDirectory() as td:

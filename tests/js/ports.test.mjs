@@ -56,11 +56,21 @@ test('configuredPort 从 app.port 读取并归一化', () => {
 });
 
 test('actualPorts 去重并过滤非法值', () => {
+  assert.deepEqual(actualPorts({ ports: ['3000'] }), [3000]);
+  assert.deepEqual(actualPorts({ ports: [65536] }), []);
   assert.deepEqual(actualPorts({ ports: [3000, 3001] }), [3000, 3001]);
   assert.deepEqual(actualPorts({ ports: [3000, 3000, '3001'] }), [3000, 3001]);
   assert.deepEqual(actualPorts({ ports: [0, 65536, 'x'] }), []);
   assert.deepEqual(actualPorts({}), []);
   assert.deepEqual(actualPorts(null), []);
+});
+
+test('配置端口可直接决定首选端口时无需重复遍历监听列表', () => {
+  for (const state of [{ running: false }, { running: true }, { running: true, listening: true }]) {
+    const app = { ...state, port: '3000', get ports() { assert.fail('读取了无关监听列表'); } };
+    assert.equal(hasPortMismatch(app), false);
+    assert.equal(preferredOpenPort(app), 3000);
+  }
 });
 
 test('hasPortMismatch：运行中且配置端口未被实际监听', () => {

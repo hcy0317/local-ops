@@ -2,7 +2,8 @@
 /* ============================================================
    overlays.js — 浮层：确认框 / 应用编辑模态 / 日志抽屉
    ============================================================ */
-import { $, el, setText, setChildren, icon, escapeHtml,
+import { $, el, setText, setChildren } from './dom.js';
+import { icon, escapeHtml,
   post, postReadonly, put, del, act, toast, state, openLayer, closeLayer,
   GLYPHS, findApp, bumpMutationEpoch, hasCapability,
   platformPresentation, currentPlatform } from './core.js';

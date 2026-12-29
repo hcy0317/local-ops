@@ -177,7 +177,7 @@ VSVersionInfo(
         StringStruct('FileDescription', 'Local Ops Console'),
         StringStruct('FileVersion', '{version}'),
         StringStruct('InternalName', '{PRODUCT_NAME}'),
-        StringStruct('LegalCopyright', 'MIT License'),
+        StringStruct('LegalCopyright', 'MITNC-1.0 (Upstream: MIT License, laogou717)'),
         StringStruct('OriginalFilename', '{PRODUCT_NAME}.exe'),
         StringStruct('ProductName', 'Local Ops Console'),
         StringStruct('ProductVersion', '{version}'),

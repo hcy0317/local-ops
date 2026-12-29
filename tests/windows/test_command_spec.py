@@ -113,7 +113,7 @@ class CommandSpecValidationTests(unittest.TestCase):
                 isfile.assert_not_called()
 
     def test_parse_edited_worklog_command_preserves_windows_argv(self):
-        python = r"C:\Users\alice\Projects\worklog-demo\.venv\Scripts\python.exe"
+        python = r"C:\Users\example\Projects\worklog-demo\.venv\Scripts\python.exe"
         for port in ("8765", "8766"):
             command = f'"{python}" -m worklog_demo --host 127.0.0.1 --port {port}'
             self.assertEqual(parse_command_line(command), direct_command_spec(

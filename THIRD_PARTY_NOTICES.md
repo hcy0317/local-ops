@@ -1,6 +1,6 @@
 # 第三方软件与素材声明
 
-项目有权许可的自有代码和文档采用根目录 `LICENSE` 中的 MIT License。MIT License 不会自动改变下列第三方素材、品牌素材或 AI 生成素材的许可状态；对外分发前必须核对来源、版本、完整许可和再分发范围，并由发布负责人确认。
+本分支有权许可的改造代码、文档与整体衍生分发采用根目录 `LICENSE` 中的 MIT + NO CLAUDE License (MITNC-1.0)（`LicenseRef-MITNC-1.0`），同时完整保留上游 [laogou717/local-ops](https://github.com/laogou717/local-ops) 的原始 MIT License 声明。根目录许可证不会自动改变下列第三方素材、品牌素材或 AI 生成素材的许可状态；对外分发前必须核对来源、版本、完整许可和再分发范围，并由发布负责人确认。
 
 素材级来源、SHA-256、修改记录与发布状态见 `ASSET_PROVENANCE.md`。两份文件必须同步维护：本文件说明适用权利和上游声明，素材台账负责逐文件追溯与发布门禁。
 

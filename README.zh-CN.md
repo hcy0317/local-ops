@@ -10,7 +10,7 @@
 
 事件驱动 **Python 3.12** 服务端 + 原生 ES Modules 战术终端界面 · Windows **Job Object** 进程隔离与固定 **UAC 提权 Broker** · **Task Scheduler COM** 与 **Docker Compose v2** 编排 · 默认回环零公网暴露
 
-![Python](https://img.shields.io/badge/Python-3.12%20ThreadingHTTP-3776AB?style=flat-square&logo=python&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-%E9%9B%B6%E6%9E%84%E5%BB%BA%20ES%20Modules-06B6D4?style=flat-square) ![Windows](https://img.shields.io/badge/Windows-11%20x64%20%E5%8E%9F%E7%94%9F%E6%B7%B1%E5%BA%A6%E9%80%82%E9%85%8D-0078D6?style=flat-square&logo=windows&logoColor=white) ![macOS](https://img.shields.io/badge/macOS-12%2B%20%E6%94%AF%E6%8C%81-111827?style=flat-square&logo=apple&logoColor=white) ![CI](https://img.shields.io/badge/CI-Ubuntu%20%C2%B7%20macOS%20%C2%B7%20Windows-22C55E?style=flat-square) ![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.12%20ThreadingHTTP-3776AB?style=flat-square&logo=python&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-%E9%9B%B6%E6%9E%84%E5%BB%BA%20ES%20Modules-06B6D4?style=flat-square) ![Windows](https://img.shields.io/badge/Windows-11%20x64%20%E5%8E%9F%E7%94%9F%E6%B7%B1%E5%BA%A6%E9%80%82%E9%85%8D-0078D6?style=flat-square&logo=windows&logoColor=white) ![macOS](https://img.shields.io/badge/macOS-12%2B%20%E6%94%AF%E6%8C%81-111827?style=flat-square&logo=apple&logoColor=white) ![CI](https://img.shields.io/badge/CI-Ubuntu%20%C2%B7%20macOS%20%C2%B7%20Windows-22C55E?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-f59e0b?style=flat-square)](./LICENSE)
 
 [版本演进](#版本定位与深度改造) · [系统架构](#系统架构) · [核心能力](#核心能力) · [快速启动](#快速启动) · [安全边界](#安全边界) · [开发与可复现打包](#开发与可复现打包)
 
@@ -132,7 +132,20 @@ python tools/check_project.py --scope common
 
 ---
 
-## 上游致谢与协议
+## 致谢
 
-- 上游项目：[laogou717/local-ops](https://github.com/laogou717/local-ops)
-- 开源协议：[MIT License](./LICENSE)
+- **[laogou717/local-ops](https://github.com/laogou717/local-ops)**（MIT License，`Copyright (c) 2026 laogou717`）—— 原始项目作者、macOS 初版原型与本地总控台核心创意来源，特此致谢。
+- **[Lucide Icons](https://lucide.dev/)**（ISC / Feather MIT）与 **[Geist Mono](https://vercel.com/font)**（OFL 1.1）—— 界面图标与等宽字体资源（完整溯源见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) 与 [`ASSET_PROVENANCE.md`](./ASSET_PROVENANCE.md)）。
+- **开源生态与工具链** —— **[Python](https://www.python.org/)**、**[psutil](https://github.com/giampaolo/psutil)**、**[pywin32](https://github.com/mhammond/pywin32)**、**[PyInstaller](https://pyinstaller.org/)**、**[Docker](https://www.docker.com/)**、**[Tailscale](https://tailscale.com/)** 与 **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**。
+
+---
+
+## 开源协议
+
+本维护分支的改造代码、Windows 11 原生移植、架构重构、文档与整体衍生分发采用 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`），完整法律条款见 [`./LICENSE`](./LICENSE)。
+
+| 适用范围 | 条款摘要 |
+| :--- | :--- |
+| **一般用户与组织（个人、学术、自托管与商业使用）** | 享有完整 MIT 风格自由，前提是保留版权声明及第 2 条排除与传递条款。 |
+| **排除主体（Section 2）** | 针对 **Anthropic, PBC** 及其关联方、爬虫、训练管线与 Claude 系列模型产品保留全部权利，并包含明确的 **文本与数据挖掘（TDM）** 退出声明。 |
+| **上游代码与第三方素材** | 来自 [laogou717/local-ops](https://github.com/laogou717/local-ops) 的上游原始部分在 [`./LICENSE`](./LICENSE) 底部完整保留原 **MIT License** 声明；图标、字体与品牌素材适用 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。 |

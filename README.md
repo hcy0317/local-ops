@@ -10,7 +10,7 @@
 
 Event-driven **Python 3.12** runtime + native ES Modules tactical web UI · Windows **Job Object** process isolation & fixed **UAC Elevation Broker** · **Task Scheduler COM** & **Docker Compose v2** orchestration · Loopback-first security
 
-![Python](https://img.shields.io/badge/Python-3.12%20ThreadingHTTP-3776AB?style=flat-square&logo=python&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-Zero--Build%20ES%20Modules-06B6D4?style=flat-square) ![Windows](https://img.shields.io/badge/Windows-11%20x64%20Native%20Port-0078D6?style=flat-square&logo=windows&logoColor=white) ![macOS](https://img.shields.io/badge/macOS-12%2B%20Supported-111827?style=flat-square&logo=apple&logoColor=white) ![CI](https://img.shields.io/badge/CI-Ubuntu%20%C2%B7%20macOS%20%C2%B7%20Windows-22C55E?style=flat-square) ![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.12%20ThreadingHTTP-3776AB?style=flat-square&logo=python&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-Zero--Build%20ES%20Modules-06B6D4?style=flat-square) ![Windows](https://img.shields.io/badge/Windows-11%20x64%20Native%20Port-0078D6?style=flat-square&logo=windows&logoColor=white) ![macOS](https://img.shields.io/badge/macOS-12%2B%20Supported-111827?style=flat-square&logo=apple&logoColor=white) ![CI](https://img.shields.io/badge/CI-Ubuntu%20%C2%B7%20macOS%20%C2%B7%20Windows-22C55E?style=flat-square) [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-f59e0b?style=flat-square)](./LICENSE)
 
 [Why This Edition](#why-this-edition) · [Architecture](#architecture) · [Core Capabilities](#core-capabilities) · [Quick Start](#quick-start) · [Security Model](#security-model) · [Development & Build](#development--reproducible-build)
 
@@ -132,7 +132,20 @@ python tools/check_project.py --scope common
 
 ---
 
-## Upstream Attribution & License
+## Acknowledgements
 
-- Upstream project: [laogou717/local-ops](https://github.com/laogou717/local-ops)
-- License: [MIT License](./LICENSE)
+- **[laogou717/local-ops](https://github.com/laogou717/local-ops)** (MIT License, `Copyright (c) 2026 laogou717`) — Original project creator, macOS prototype, and core local control-plane concept.
+- **[Lucide Icons](https://lucide.dev/)** (ISC / Feather MIT) & **[Geist Mono](https://vercel.com/font)** (OFL 1.1) — Bundled icon set and monospace typography (full provenance in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) and [`ASSET_PROVENANCE.md`](./ASSET_PROVENANCE.md)).
+- **Ecosystem & Tooling** — **[Python](https://www.python.org/)**, **[psutil](https://github.com/giampaolo/psutil)**, **[pywin32](https://github.com/mhammond/pywin32)**, **[PyInstaller](https://pyinstaller.org/)**, **[Docker](https://www.docker.com/)**, **[Tailscale](https://tailscale.com/)**, and **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**.
+
+---
+
+## License
+
+This fork's modifications, Windows 11 port, architecture refactoring, documentation, and combined derivative distribution are licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`) — see [`./LICENSE`](./LICENSE).
+
+| Scope | Terms Summary |
+| :--- | :--- |
+| **Everyone Else (Personal, Academic, Self-Hosted & Commercial)** | Full MIT-style freedoms subject to notice and Section 2 flow-down. |
+| **Excluded Party (Section 2)** | All rights are reserved against **Anthropic, PBC** and its affiliates, crawlers/scrapers, training pipelines, and Claude-related model products, including an express **TDM** opt-out. |
+| **Upstream & Third-Party Assets** | Original upstream portions from [laogou717/local-ops](https://github.com/laogou717/local-ops) preserve their original **MIT License** notice in [`./LICENSE`](./LICENSE); icons, fonts, and brand assets follow [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md). |

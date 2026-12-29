@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-label="LOCAL-OPS">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#060A12"/>
+      <stop offset="55%" stop-color="#0D1526"/>
+      <stop offset="100%" stop-color="#060A12"/>
+    </linearGradient>
+    <linearGradient id="gradAccent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22C55E"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="18%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="84%" cy="52%" r="44%">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="gridPat" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="rgba(148,163,184,0.08)" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="340" rx="20" fill="url(#bgGrad)"/>
+  <rect width="1200" height="340" rx="20" fill="url(#gridPat)"/>
+  <rect width="1200" height="340" rx="20" fill="url(#glowLeft)"/>
+  <rect width="1200" height="340" rx="20" fill="url(#glowRight)"/>
+  <rect x="1" y="1" width="1198" height="338" rx="19" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="1.5"/>
+
+  <g transform="translate(64, 58)">
+    <rect width="436" height="28" rx="14" fill="rgba(56,189,248,0.12)" stroke="url(#gradAccent)" stroke-opacity="0.6" stroke-width="1"/>
+    <text x="16" y="18.5" fill="#06B6D4" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="12" font-weight="700" letter-spacing="1.2">ZERO-BUILD · PYTHON 3.12 · SSE TELEMETRY</text>
+  </g>
+
+  <text x="64" y="156" fill="#F8FAFC" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="52" font-weight="800" letter-spacing="-0.5">LOCAL-OPS</text>
+  <rect x="64" y="176" width="120" height="4" rx="2" fill="url(#gradAccent)"/>
+  <text x="64" y="216" fill="#CBD5E1" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18.5" font-weight="400">Tactical Local Service Console · Windows Native &amp; macOS Control Plane</text>
+
+  
+    <g transform="translate(64, 256)">
+      <rect width="158" height="32" rx="16" fill="rgba(255,255,255,0.05)" stroke="url(#gradAccent)" stroke-opacity="0.45" stroke-width="1"/>
+      <circle cx="16" cy="16" r="4" fill="#06B6D4"/>
+      <text x="30" y="21" fill="#E2E8F0" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="12.5" font-weight="600">Job Object Sandbox</text>
+    </g>
+    <g transform="translate(236, 256)">
+      <rect width="158" height="32" rx="16" fill="rgba(255,255,255,0.05)" stroke="url(#gradAccent)" stroke-opacity="0.45" stroke-width="1"/>
+      <circle cx="16" cy="16" r="4" fill="#22C55E"/>
+      <text x="30" y="21" fill="#E2E8F0" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="12.5" font-weight="600">Task Scheduler COM</text>
+    </g>
+    <g transform="translate(408, 256)">
+      <rect width="158" height="32" rx="16" fill="rgba(255,255,255,0.05)" stroke="url(#gradAccent)" stroke-opacity="0.45" stroke-width="1"/>
+      <circle cx="16" cy="16" r="4" fill="#06B6D4"/>
+      <text x="30" y="21" fill="#E2E8F0" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="12.5" font-weight="600">Docker Compose v2</text>
+    </g>
+    <g transform="translate(580, 256)">
+      <rect width="158" height="32" rx="16" fill="rgba(255,255,255,0.05)" stroke="url(#gradAccent)" stroke-opacity="0.45" stroke-width="1"/>
+      <circle cx="16" cy="16" r="4" fill="#22C55E"/>
+      <text x="30" y="21" fill="#E2E8F0" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="12.5" font-weight="600">Elevation Broker</text>
+    </g>
+  
+    <g transform="translate(790, 56)">
+      <rect width="340" height="228" rx="16" fill="rgba(15,23,42,0.82)" stroke="url(#gradAccent)" stroke-opacity="0.5" stroke-width="1.2"/>
+      <rect width="340" height="36" rx="16" fill="rgba(255,255,255,0.04)"/>
+      <circle cx="22" cy="18" r="5" fill="#F87171"/><circle cx="40" cy="18" r="5" fill="#FBBF24"/><circle cx="58" cy="18" r="5" fill="#34D399"/>
+      <rect x="24" y="56" width="128" height="10" rx="5" fill="#06B6D4" opacity="0.85"/>
+      <rect x="24" y="78" width="246" height="8" rx="4" fill="#94A3B8" opacity="0.35"/>
+      <rect x="24" y="96" width="198" height="8" rx="4" fill="#94A3B8" opacity="0.25"/>
+      <rect x="24" y="122" width="136" height="82" rx="10" fill="rgba(56,189,248,0.08)" stroke="#06B6D4" stroke-opacity="0.35"/>
+      <polyline points="38,186 64,166 88,176 116,144 146,156" fill="none" stroke="#06B6D4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="176" y="122" width="140" height="82" rx="10" fill="rgba(129,140,248,0.08)" stroke="#22C55E" stroke-opacity="0.35"/>
+      <rect x="192" y="142" width="108" height="10" rx="5" fill="#22C55E" opacity="0.65"/>
+      <rect x="192" y="162" width="84" height="10" rx="5" fill="#38BDF8" opacity="0.5"/>
+      <rect x="192" y="182" width="96" height="8" rx="4" fill="#CBD5E1" opacity="0.3"/>
+    </g>
+</svg>

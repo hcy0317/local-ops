@@ -5,7 +5,8 @@
    端口/资源 TOP 5、小贴士、快捷操作、导航轨连接状态与版本。
    全部数据来自 /api/state 轮询快照，不新增后端接口。
    ============================================================ */
-import { $, el, setText, setChildren, icon, state, fmtClock, taskExitStatus,
+import { $, el, setText, setAttr, setHidden, setDisabled, setChildren } from './dom.js';
+import { icon, state, fmtClock, taskExitStatus,
   openLayer, closeLayer, act, post, toast, escapeHtml, applyTheme,
   taskNotificationsEnabled, toggleTaskNotifications, currentPlatform,
   platformPresentation, shortcutLabel, hasCapability } from './core.js';
@@ -230,6 +231,12 @@ function feedItem(ev) {
 }
 
 function renderFeedInto(list, events, emptyText) {
+  /* 普通动态也会挤掉容量上限处的旧告警，需比较整个可见窗口。 */
+  const visible = events.slice(0, 12);
+  const previous = list._visibleEvents;
+  if (previous && visible.length === previous.length
+      && visible.every((event, i) => event === previous[i])) return;
+  list._visibleEvents = visible;
   list.replaceChildren();
   if (!events.length) {
     const empty = el('div', 'feed-empty');
@@ -237,7 +244,7 @@ function renderFeedInto(list, events, emptyText) {
     list.appendChild(empty);
     return;
   }
-  for (const ev of events.slice(0, 12)) list.appendChild(feedItem(ev));
+  for (const ev of visible) list.appendChild(feedItem(ev));
 }
 
 function renderFeeds() {
@@ -257,76 +264,86 @@ function mineServices(data) {
   return (data.services || []).filter(s => s.group === 'mine' && !s.hidden);
 }
 
-function renderTopPortsInto(container, data) {
-  const apps = data.apps || [];
-  const rows = mineServices(data)
-    .filter(s => Number.isInteger(s.port))
-    .sort((a, b) => a.port - b.port)
-    .slice(0, 5);
-  container.replaceChildren();
+/* TOP 5 的行按名次复用，两个视图的端口榜共用同一轮结果。 */
+function renderRanking(container, rows, emptyText, update) {
+  const placeholder = container.firstElementChild?.classList.contains('t5-empty');
   if (!rows.length) {
+    if (placeholder) return;
     const empty = el('div', 't5-empty');
-    empty.textContent = '暂无监听端口';
-    container.appendChild(empty);
+    empty.textContent = emptyText;
+    container.replaceChildren(empty);
     return;
   }
+  if (placeholder) container.replaceChildren();
+  while (container.childElementCount > rows.length) container.lastElementChild.remove();
   rows.forEach((svc, i) => {
-    const row = el('div', 't5-row');
-    const rank = el('span', 't5-rank');
-    rank.textContent = String(i + 1);
-    const port = el('span', 't5-port');
-    port.textContent = ':' + svc.port;
-    const name = el('span', 't5-name');
-    name.textContent = svc.appName || svc.project || svc.name || '本地服务';
-    name.title = name.textContent;
-    row.append(rank, port, name);
-    const conflict = apps.some(a => a.portOccupied && configuredPort(a) === svc.port);
-    if (conflict) {
-      const tag = el('span', 't5-tag');
-      tag.textContent = '冲突';
-      row.appendChild(tag);
+    let row = container.children[i];
+    if (!row) {
+      row = el('div', 't5-row');
+      const rank = el('span', 't5-rank');
+      rank.textContent = String(i + 1);
+      row._r = { name: el('span', 't5-name') };
+      row.append(rank, row._r.name);
+      container.appendChild(row);
     }
-    container.appendChild(row);
+    const title = svc.appName || svc.project || svc.name || '本地服务';
+    setText(row._r.name, title);
+    setAttr(row._r.name, 'title', title);
+    update(row, svc);
   });
 }
 
-function renderTopRes(data) {
+function renderTopPorts(mine, apps) {
+  const rows = mine.filter(s => Number.isInteger(s.port))
+    .sort((a, b) => a.port - b.port)
+    .slice(0, 5);
+  const conflicts = new Set(apps.filter(a => a.portOccupied).map(configuredPort));
+  const update = (row, svc) => {
+    const r = row._r;
+    if (!r.port) {
+      r.port = el('span', 't5-port');
+      r.name.before(r.port);
+    }
+    setText(r.port, ':' + svc.port);
+    const conflict = conflicts.has(svc.port);
+    if (conflict && !r.tag) {
+      r.tag = el('span', 't5-tag');
+      r.tag.textContent = '冲突';
+      row.appendChild(r.tag);
+    } else if (!conflict && r.tag) {
+      r.tag.remove();
+      r.tag = null;
+    }
+  };
+  renderRanking(topPortsL, rows, '暂无监听端口', update);
+  renderRanking(topPortsS, rows, '暂无监听端口', update);
+}
+
+function renderTopRes(data, mine = mineServices(data)) {
   const seenPids = new Set();
-  const rows = mineServices(data)
+  const rows = mine
     .filter(svc => {
       if (seenPids.has(svc.pid)) return false;
       seenPids.add(svc.pid);
       return true;
     })
-    .slice()
     .sort((a, b) => (b[resMetric] || 0) - (a[resMetric] || 0))
     .slice(0, 5);
-  topResS.replaceChildren();
-  if (!rows.length) {
-    const empty = el('div', 't5-empty');
-    empty.textContent = '暂无服务进程';
-    topResS.appendChild(empty);
-    return;
-  }
-  rows.forEach((svc, i) => {
-    const row = el('div', 't5-row');
-    const rank = el('span', 't5-rank');
-    rank.textContent = String(i + 1);
-    const name = el('span', 't5-name');
-    name.textContent = svc.appName || svc.project || svc.name || '本地服务';
-    name.title = name.textContent;
-    const val = el('span', 't5-val');
+  renderRanking(topResS, rows, '暂无服务进程', (row, svc) => {
+    const r = row._r;
+    if (!r.val) {
+      r.val = el('span', 't5-val');
+      const bar = el('span', 't5-bar');
+      r.fill = el('i');
+      bar.appendChild(r.fill);
+      row.append(bar, r.val);
+    }
     const raw = typeof svc[resMetric] === 'number' ? svc[resMetric] : 0;
     const pct = resMetric === 'cpu' ? normalizeHostCpuPercent(
       raw, data.logicalCpuCount || navigator.hardwareConcurrency,
     ) : raw;
-    val.textContent = pct.toFixed(1) + '%';
-    const bar = el('span', 't5-bar');
-    const fill = el('i');
-    fill.style.width = Math.max(2, Math.min(100, pct)) + '%';
-    bar.appendChild(fill);
-    row.append(rank, name, bar, val);
-    topResS.appendChild(row);
+    setText(r.val, pct.toFixed(1) + '%');
+    r.fill.style.width = Math.max(2, Math.min(100, pct)) + '%';
   });
 }
 
@@ -347,7 +364,7 @@ function renderTips(data) {
       ' 打开命令面板，可以快速启动、停止任意应用。';
   }
   setText(tipsText, text);
-  tipsAction.hidden = !actionable;
+  setHidden(tipsAction, !actionable);
 }
 
 /* ---------------- 主入口（每轮轮询调用） ---------------- */
@@ -357,17 +374,17 @@ export function renderWidgets(data) {
   if (prevSnap) diffSnapshot(prevSnap, next);
   prevSnap = next;
   renderFeeds();
-  renderTopPortsInto(topPortsL, data);
-  renderTopPortsInto(topPortsS, data);
-  renderTopRes(data);
+  const mine = mineServices(data);
+  renderTopPorts(mine, data.apps || []);
+  renderTopRes(data, mine);
   renderTips(data);
   setText($('#cmdkShortcut'), shortcutLabel('K', data));
   setText($('#logsShortcut'), shortcutLabel('J', data));
   setText($('#pasteShortcut'), shortcutLabel('V', data));
   const batchStop = $('#batchStopAction');
   const canStop = hasCapability('stop_managed', data);
-  batchStop.hidden = !canStop;
-  batchStop.disabled = !canStop;
+  setHidden(batchStop, !canStop);
+  setDisabled(batchStop, !canStop);
   setText(railVer, data.version ? 'v' + data.version : 'v—');
 }
 

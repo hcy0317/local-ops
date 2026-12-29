@@ -660,6 +660,38 @@ class ElevationBrokerHttpTests(unittest.TestCase):
             "stop_elevated", [call[0] for call in self.platform.calls]
         )
 
+    def test_stop_mismatch_refreshes_display_and_failed_query_never_grants_stop(self):
+        self.unlock_browser_session()
+        info = {
+            "owner": OWNER_SID, "comm": EXECUTABLE,
+            "args": r'C:\Tools\AdminTool.exe --profile "alpha beta"',
+            "etime": 10, "createTime": 100.0,
+        }
+        self.platform.processes = ProcessSnapshot(ScanStatus.OK, {1200: info})
+        status, state, _ = self.harness.request("GET", "/api/state", headers=self.headers)
+        self.assertEqual(status, 200)
+        original = state["apps"][0]["observedProcesses"]
+        self.assertEqual(original, [{"pid": 1200, "createTime": 100.0}])
+        for snapshot, expected in (
+            (ProcessSnapshot(ScanStatus.OK, {1201: dict(info, createTime=200.0)}),
+             "PROGRAM_OBSERVATION_MISMATCH"),
+            (ProcessSnapshot(ScanStatus.FAILED), "PROGRAM_STOP_UNVERIFIED"),
+        ):
+            self.platform.processes = snapshot
+            status, result, _ = self.harness.request(
+                "POST", "/api/apps/deadbeef/stop",
+                {"expectedGeneration": None, "expectedProcesses": original}, self.headers)
+            self.assertEqual((status, result["code"]), (409, expected))
+            status, state, _ = self.harness.request("GET", "/api/state", headers=self.headers)
+            self.assertEqual(status, 200)
+            row = state["apps"][0]
+            if snapshot.status is ScanStatus.FAILED:
+                self.assertEqual(row["lifecycleStatus"], "unknown")
+                self.assertFalse(row["controlAvailable"])
+            else:
+                self.assertEqual(row["observedProcesses"], [{"pid": 1201, "createTime": 200.0}])
+        self.assertNotIn("stop_elevated", [name for name, _ in self.platform.calls])
+
     def test_delete_removes_only_favorite_without_broker_uac(self):
         status, body, _ = self.harness.request(
             "DELETE", "/api/apps/deadbeef",

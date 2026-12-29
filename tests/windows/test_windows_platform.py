@@ -641,6 +641,7 @@ class WindowsPlatformTests(unittest.TestCase):
         }
 
         with mock.patch("psutil.Process", side_effect=[first, second]), \
+                mock.patch.object(psutil, "_ppid_map", create=True, return_value={4242: 1}), \
                 mock.patch("time.perf_counter", side_effect=[10.0, 12.0]):
             baseline = self.platform.process_snapshot({4242}, with_owner=False)
             sampled = self.platform.process_snapshot({4242}, with_owner=False)

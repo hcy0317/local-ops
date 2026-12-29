@@ -658,11 +658,15 @@ class IsolatedWindowsLifecycleTests(unittest.TestCase):
             | win32process.CREATE_NO_WINDOW,
         )
         self.sentinels.append(sentinel)
+        ready = os.path.join(self.temp.name, "sigbreak-ready")
         identity = self._launch(
-            "import signal,time; "
-            "signal.signal(signal.SIGBREAK, lambda *_: None); time.sleep(60)"
+            "import signal,time; from pathlib import Path; "
+            "signal.signal(signal.SIGBREAK, lambda *_: None); "
+            f"Path({ready!r}).touch(); time.sleep(60)"
         )
         self._activate(identity)
+        # Activation resumes the process before Python installs its handler.
+        self.assertTrue(self._wait(lambda: os.path.isfile(ready)), "SIGBREAK handler not ready")
 
         graceful = self.platform.stop_managed(identity, force=False, timeout=0.2)
         self.assertFalse(graceful.ok)

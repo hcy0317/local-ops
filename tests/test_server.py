@@ -1368,6 +1368,15 @@ class PortConflictTests(unittest.TestCase):
 
 
 class StateTests(unittest.TestCase):
+    def setUp(self):
+        # These legacy, UID and process-group fixtures describe the POSIX
+        # adapter. Never look up their invented PIDs on the host running tests.
+        platform = FakePlatform(name="macos")
+        platform.launch_environment = lambda _token, _env: {"PATH": ""}
+        self.enterContext(mock.patch.object(server, "PLATFORM", platform))
+        self.enterContext(mock.patch.object(server, "SELF_UID", platform.principal.numeric_id))
+        self.enterContext(mock.patch.object(server, "SELF_PRINCIPAL", platform.principal))
+
     def test_loopback_app_ignores_only_nonlocal_listeners_in_state(self):
         app = {**server.Config.APP_DEFAULT, "id": "worklog", "name": "墨迹工作台",
                "command": "python.exe --host 127.0.0.1 --port 8765", "port": 8765,
@@ -1389,21 +1398,20 @@ class StateTests(unittest.TestCase):
 
     def test_app_and_service_expose_ipv6_aware_open_host(self):
         app = {**server.Config.APP_DEFAULT, "id": "vite", "name": "公众号排版",
-               "command": "npm run dev", "cwd": "/tmp/vite", "port": 5173}
+               "command": "npm run dev", "cwd": "/tmp/vite", "port": 5173,
+               "lastPgid": 4242, "runToken": "vite-test"}
         listeners = {(4242, 5173): {"::1"}}
         proc = {
             4242: {
                 "uid": server.SELF_UID, "comm": "/usr/local/bin/node",
-                "args": "node vite", "cpu": 0.1, "mem": 0.2, "etime": 12,
+                "args": "node vite console-run:vite-test", "cpu": 0.1, "mem": 0.2, "etime": 12,
             },
         }
         with mock.patch.object(server, "scan_listeners", return_value=listeners), \
                 mock.patch.object(server, "ps_snapshot", return_value=proc), \
                 mock.patch.object(server, "lsof_cwds",
                                   return_value={4242: "/tmp/vite"}), \
-                mock.patch.object(
-                    server, "managed_process_index",
-                    return_value=({"vite": [4242]}, proc, {})):
+                mock.patch.object(server, "pgid_members_map", return_value={4242: [4242]}):
             service = server.build_services({"apps": [app]})[0][0]
             built_app = server.build_apps({"apps": [app]}, listeners)[0]
 
@@ -1431,9 +1439,7 @@ class StateTests(unittest.TestCase):
             mock.patch.object(server, "lsof_cwds",
                               return_value={83182: "/tmp/new-blog"}),
         ]
-        with common[0], common[1], common[2], mock.patch.object(
-                server, "managed_process_index",
-                return_value=({"old-card": []}, {}, {})):
+        with common[0], common[1], common[2]:
             row = server.build_services({"apps": [app]})[0][0]
 
         self.assertIsNone(row["appId"])
@@ -1441,15 +1447,15 @@ class StateTests(unittest.TestCase):
         self.assertEqual(row["project"], "new-blog")
         self.assertEqual(row["instanceKey"], "83182:3000")
 
+        app.update(lastPgid=83182, runToken="test-run")
+        listener[83182]["args"] = "next-server console-run:test-run"
         with mock.patch.object(server, "scan_listeners",
                                return_value={(83182, 3000)}), \
                 mock.patch.object(server, "ps_snapshot",
                                   return_value=listener), \
                 mock.patch.object(server, "lsof_cwds",
                                   return_value={83182: "/tmp/old"}), \
-                mock.patch.object(
-                    server, "managed_process_index",
-                    return_value=({"old-card": [83182]}, {}, {})):
+                mock.patch.object(server, "pgid_members_map", return_value={83182: [83182]}):
             managed_row = server.build_services({"apps": [app]})[0][0]
 
         self.assertEqual(managed_row["appId"], "old-card")
@@ -1461,9 +1467,7 @@ class StateTests(unittest.TestCase):
                "port": 8080, "lastPid": 999}
         proc = {999: {"uid": server.SELF_UID, "comm": "/usr/bin/python3",
                       "args": "python3 app.py", "etime": 42}}
-        with mock.patch.object(
-                server, "managed_process_index", return_value=({"legacy": []}, {}, {})), \
-                mock.patch.object(server, "ps_snapshot", return_value=proc), \
+        with mock.patch.object(server, "ps_snapshot", return_value=proc), \
                 mock.patch.object(server, "lsof_cwds", return_value={999: "/tmp/project"}):
             row = server.build_apps({"apps": [app]}, {(999, 8080)})[0]
         self.assertTrue(row["running"])
@@ -1478,9 +1482,7 @@ class StateTests(unittest.TestCase):
     def test_foreign_listener_is_conflict_not_running(self):
         app = {**server.Config.APP_DEFAULT, "id": "a", "name": "A",
                "command": "x", "port": 8080}
-        with mock.patch.object(
-                server, "managed_process_index", return_value=({"a": []}, {}, {})), \
-                mock.patch.object(server, "ps_snapshot", return_value={
+        with mock.patch.object(server, "ps_snapshot", return_value={
                     999: {"uid": server.SELF_UID, "comm": "/usr/bin/python3",
                           "args": "python3 other.py", "etime": 42},
                 }), \

@@ -2,8 +2,10 @@
 /* ============================================================
    services.js — 服务监控：表格行 / 关注进程 / 折叠分区
    ============================================================ */
-import { $, el, setText, setChildren, setKpi, setKpiUnit, icon, iconBtn,
-  post, act, toast, reconcile, state, truncateMiddle,
+import { $, el, setText, setAttr, setHidden, setDisabled, setChildren, setKpi,
+  setKpiUnit, reconcile, filterRows } from './dom.js';
+import { icon, iconBtn,
+  post, act, toast, state, truncateMiddle,
   fmtUptime, fmtPct, fmtClock, localServiceUrl, hasCapability,
   platformPresentation } from './core.js';
 import { confirmKill, openAppModal } from './overlays.js';
@@ -326,27 +328,25 @@ function createServiceRow(kind) {
   return row;
 }
 
-function updateServiceRow(row, svc) {
+function updateServiceRow(row, svc, appIds) {
   const r = row._r;
   /* 主标题：关联启动台应用 > 项目名 > 进程名；副标题：进程名 · PID */
   const title = svc.appName || svc.project || svc.name || '';
   setText(r.name, title);
-  r.name.title = title;
-  r.mark.hidden = !svc.appId;
-  setText(r.subText, svc.name || '');
+  setAttr(r.name, 'title', title);
+  setHidden(r.mark, !svc.appId);
   /* 来源徽标：哪个应用/AI 助手启动了这个进程（尽力判断） */
   const origin = svc.origin && svc.origin.label ? svc.origin : null;
+  setText(r.subText, (svc.name || '') + (origin ? ' · ' + origin.label : ''));
+  setHidden(r.subIcon, !origin);
   if (origin) {
     if (r._originIcon !== origin.icon) {
       r._originIcon = origin.icon;
       setChildren(r.subIcon, icon(origin.icon || 'package', 10));
     }
-    r.subIcon.hidden = false;
-    r.subIcon.title = '由 ' + origin.label + ' 启动';
-    setText(r.subText, (svc.name || '') + ' · ' + origin.label);
+    setAttr(r.subIcon, 'title', '由 ' + origin.label + ' 启动');
   } else {
     r._originIcon = null;
-    r.subIcon.hidden = true;
     r.subIcon.removeAttribute('title');
   }
   setText(r.pid, svc.pid ? String(svc.pid) : '—');
@@ -355,18 +355,17 @@ function updateServiceRow(row, svc) {
     r.ldCpuFill.style.width = cpuPercent <= 0
       ? '0%' : Math.max(2, cpuPercent) + '%';
   }
+  setHidden(r.port, svc.port == null);
   if (svc.port != null) {
-    r.port.hidden = false;
     setText(r.port, ':' + svc.port);
-    r.port.title = '打开 ' + localServiceUrl(svc, svc.port);
-    r.port.setAttribute('aria-label', '打开 ' + title + '，端口 ' + svc.port);
+    setAttr(r.port, 'title', '打开 ' + localServiceUrl(svc, svc.port));
+    setAttr(r.port, 'aria-label', '打开 ' + title + '，端口 ' + svc.port);
   } else {
-    r.port.hidden = true;
     r.port.removeAttribute('aria-label');
   }
   const full = svc.cwd || '';
   setText(r.cwd, full ? truncateMiddle(full) : '');
-  r.cwd.title = full;
+  setAttr(r.cwd, 'title', full);
   setText(r.ldCpu, fmtPct(cpuPercent));
   setText(r.ldMem, fmtPct(svc.mem));
   setText(r.up, fmtUptime(svc.uptimeSec));
@@ -377,8 +376,8 @@ function updateServiceRow(row, svc) {
     }
     r.pin.classList.toggle('active', !!svc.pinned);
   }
-  if (r.demote) r.demote.hidden = !svc.promoted;
-  if (r.kill) r.kill.hidden = !hasCapability('kill_external');
+  if (r.demote) setHidden(r.demote, !svc.promoted);
+  if (r.kill) setHidden(r.kill, !hasCapability('kill_external'));
   setText(r.cmdCode, svc.cmd || '');
   if (r.add) {
     const linked = !!svc.appId;
@@ -387,13 +386,13 @@ function updateServiceRow(row, svc) {
       setChildren(r.add, icon(linked ? 'pencil' : 'plus', 15));
     }
     r.add.classList.toggle('active', linked);
-    r.add.disabled = linked && !((state.data && state.data.apps) || [])
-      .some(app => app.id === svc.appId);
+    setDisabled(r.add, linked && !appIds.has(svc.appId));
   }
   const label = (action, button) => {
     if (!button) return;
-    button.title = action + '：' + title;
-    button.setAttribute('aria-label', action + '：' + title);
+    const text = action + '：' + title;
+    setAttr(button, 'title', text);
+    setAttr(button, 'aria-label', text);
   };
   label(svc.appId ? '编辑启动台应用' : hasCapability('attach_external')
     ? '添加到启动台并认领进程' : '创建未认领的启动台应用', r.add);
@@ -464,26 +463,26 @@ function updateDiscoveryRow(row, svc) {
     (svc.port != null ? ' · :' + svc.port : ''));
   const detail = svc.cwd || svc.cmd || '';
   setText(r.detail, detail ? truncateMiddle(detail, 72) : '未能读取工作目录');
-  r.detail.title = detail;
-  row.classList.remove('is-offline');
+  setAttr(r.detail, 'title', detail);
+  row.classList.toggle('is-offline', false);
   const canAttach = hasCapability('attach_external');
-  r.add.textContent = canAttach ? '加入启动台' : '创建未认领卡片';
-  r.add.title = canAttach ? '' : platformPresentation().lifecycleNotice;
-  r.add.setAttribute('aria-label', canAttach
+  setText(r.add, canAttach ? '加入启动台' : '创建未认领卡片');
+  setAttr(r.add, 'title', canAttach ? '' : platformPresentation().lifecycleNotice);
+  setAttr(r.add, 'aria-label', canAttach
     ? '将 ' + title + ' 加入启动台并认领进程'
     : '为 ' + title + ' 创建未认领的启动台应用');
-  r.ignore.setAttribute('aria-label', '忽略并隐藏 ' + title + ' 的端口 ' + svc.port);
-  r.dismiss.setAttribute('aria-label', '暂时关闭 ' + title + ' 的新端口提醒');
+  setAttr(r.ignore, 'aria-label', '忽略并隐藏 ' + title + ' 的端口 ' + svc.port);
+  setAttr(r.dismiss, 'aria-label', '暂时关闭 ' + title + ' 的新端口提醒');
 }
 
 function renderPortDiscovery() {
   const items = [...discoveryItems.values()];
   /* 先解除 hidden，再插入 live region 内容，确保首次发现可被读屏宣布。 */
-  portDiscovery.hidden = items.length === 0;
+  setHidden(portDiscovery, items.length === 0);
   reconcile(portDiscoveryList, items, serviceKey,
     createDiscoveryRow, updateDiscoveryRow, true);
   setText(portDiscoveryCount, String(items.length));
-  portDiscoveryCount.setAttribute('aria-label', items.length + ' 个待处理的新端口');
+  setAttr(portDiscoveryCount, 'aria-label', items.length + ' 个待处理的新端口');
 }
 
 /* ---------------- 关注的进程 ---------------- */
@@ -547,18 +546,18 @@ function createWatchRow() {
 function updateWatchRow(row, w) {
   const r = row._r;
   setText(r.name, w.name || '');
-  r.name.title = w.cmd || w.name || '';
+  setAttr(r.name, 'title', w.cmd || w.name || '');
   setText(r.kw, w.keyword || '');
   setText(r.pid, String(w.pid));
   setText(r.ldCpu, fmtPct(serviceCpuPercent(w.cpu)));
   setText(r.ldMem, fmtPct(w.mem));
   setText(r.up, fmtUptime(w.uptimeSec));
   const target = w.name || ('PID ' + w.pid);
-  r.unwatch.title = '取消关注：' + target + '（不会结束进程）';
-  r.unwatch.setAttribute('aria-label', '取消关注：' + target + '，不会结束进程');
-  r.kill.hidden = !hasCapability('kill_external');
-  r.kill.title = '结束进程：' + target;
-  r.kill.setAttribute('aria-label', '结束进程：' + target);
+  setAttr(r.unwatch, 'title', '取消关注：' + target + '（不会结束进程）');
+  setAttr(r.unwatch, 'aria-label', '取消关注：' + target + '，不会结束进程');
+  setHidden(r.kill, !hasCapability('kill_external'));
+  setAttr(r.kill, 'title', '结束进程：' + target);
+  setAttr(r.kill, 'aria-label', '结束进程：' + target);
 }
 
 function createChip(kw) {
@@ -593,7 +592,7 @@ function renderSpark(id, history) {
   const offset = 100 - step * (n - 1);
   const points = history.map((v, i) =>
     (offset + step * i).toFixed(1) + ',' + (25 - (v / max) * 22).toFixed(1));
-  line.setAttribute('points', points.join(' '));
+  setAttr(line, 'points', points.join(' '));
 }
 
 const MINE_FILTERS = [['all', '全部'], ['linked', '关联启动台'], ['pinned', '已置顶']];
@@ -631,20 +630,12 @@ function renderMineFilterChips(mine, onPick) {
   }
 }
 
-function applyMineFilter(mineListEl, mine) {
-  const byKey = new Map(mine.map(s => [serviceKey(s), s]));
-  for (const row of mineListEl.querySelectorAll('.tr[data-key]')) {
-    const svc = byKey.get(row.dataset.key);
-    row.hidden = svc ? !matchMineFilter(svc, mineFilter) : false;
-  }
-}
-
 function syncMineFilterUI() {
   renderMineFilterChips(latestMine, key => {
     mineFilter = key;
     syncMineFilterUI();
   });
-  applyMineFilter(mineList, latestMine);
+  filterRows(mineList, latestMine, serviceKey, mineFilter, matchMineFilter);
 }
 
 export function renderServices(d, firstRender) {
@@ -691,9 +682,11 @@ export function renderServices(d, firstRender) {
   setText($('#statWarnSub'), warnCount ? '需要处理' : '无需处理');
   renderPortDiscovery();
 
-  reconcile(mineList, mine, serviceKey, () => createServiceRow('mine'), updateServiceRow, firstRender);
-  reconcile(bgList, bg, serviceKey, () => createServiceRow('background'), updateServiceRow, firstRender);
-  reconcile(hiddenList, hid, serviceKey, () => createServiceRow('hidden'), updateServiceRow, firstRender);
+  const appIds = new Set((d.apps || []).map(app => app.id));
+  const update = (row, svc) => updateServiceRow(row, svc, appIds);
+  reconcile(mineList, mine, serviceKey, () => createServiceRow('mine'), update, firstRender);
+  reconcile(bgList, bg, serviceKey, () => createServiceRow('background'), update, firstRender);
+  reconcile(hiddenList, hid, serviceKey, () => createServiceRow('hidden'), update, firstRender);
   reconcile(watchList, watched, w => w.pid, createWatchRow, updateWatchRow, firstRender);
   reconcile(watchChips, keywords, k => k, createChip, () => {}, firstRender);
   latestMine = mine;
@@ -701,12 +694,12 @@ export function renderServices(d, firstRender) {
 
   setText($('#mineSecCount'), mine.length ? String(mine.length) : '');
   setText(bgCount, String(bg.length));
-  hiddenPanel.hidden = hid.length === 0;
+  setHidden(hiddenPanel, hid.length === 0);
   setText(hiddenCount, '已隐藏 ' + hid.length + ' 个');
 
-  mineEmpty.hidden = mine.length > 0;
-  bgEmpty.hidden = bg.length > 0;
-  watchEmpty.hidden = watched.length > 0;
+  setHidden(mineEmpty, mine.length > 0);
+  setHidden(bgEmpty, bg.length > 0);
+  setHidden(watchEmpty, watched.length > 0);
   if (!watched.length) {
     setText(watchEmptyText, keywords.length
       ? '暂无匹配「' + keywords.join('、') + '」的进程'

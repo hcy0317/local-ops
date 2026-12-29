@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { setText, setAttr, setHidden, setDisabled } from '../../static/js/dom.js';
 
 const source = readFileSync(new URL('../../static/app.js', import.meta.url), 'utf8');
 const section = source.slice(source.indexOf('let brokerPromptedConsolePid'),
@@ -18,10 +19,12 @@ function harness() {
     state: { data }, document: { hidden: false },
     $: id => {
       if (!nodes.has(id)) nodes.set(id, { classList: { toggle() {} },
+        getAttribute(name) { return this[name]; },
+        setAttribute(name, value) { this[name] = value; },
         appendChild() {}, addEventListener(type, fn) { this[type] = fn; } });
       return nodes.get(id);
     },
-    icon() {}, setText(node, text) { node.textContent = text; }, toast() {},
+    icon() {}, setText, setAttr, setHidden, setDisabled, toast() {},
     currentPlatform: () => data.platform,
     hasCapability: key => data.capabilities[key] === true,
     activeLayer: () => layer,

@@ -2,7 +2,8 @@
 /* ============================================================
    app.js — 入口：视图切换 / 轮询 / 命令面板 / 总控台自身
    ============================================================ */
-import { $, el, setText, setChildren, icon, escapeHtml,
+import { $, el, setText, setAttr, setHidden, setDisabled, setChildren } from './js/dom.js';
+import { icon, escapeHtml,
   post, act, toast, state, DISCONNECTED_TEXT, notifyTaskCompletions,
   applyTheme, initThemeToggle, applyUiTheme,
   currentUiTheme, reconcilePendingUiTheme, trapLayerFocus,
@@ -26,8 +27,7 @@ import { configuredPort, actualPorts, portIsOpenable,
 import { lifecyclePayload, lifecycleSnapshot, runLifecycleMutation } from './js/lifecycle.js';
 import { buildStateHealthNotice, ConnectionFailureTracker } from './js/connectivity.js';
 import { commitMutationFeedback } from './js/mutation-state.js';
-import { decodeStateEvent, nextPollDelay, stateStreamUrl,
-  streamIsLive, streamIsSilent } from './js/refresh.js';
+import { createStateStream, nextPollDelay } from './js/refresh.js';
 
 /* ---------------- DOM 引用 ---------------- */
 const banner = $('#banner');
@@ -63,15 +63,15 @@ brokerSessionBtn.addEventListener('click', () => {
 
 function renderBrokerSession() {
   const broker = (state.data && state.data.elevationBroker) || {};
-  brokerSessionBtn.hidden = currentPlatform() !== 'windows'
-    || !hasCapability('manage_elevation_broker');
+  setHidden(brokerSessionBtn, currentPlatform() !== 'windows'
+    || !hasCapability('manage_elevation_broker'));
   const authorized = broker.sessionAuthorized === true;
   setText(brokerSessionLabel, authorized ? '管理员已授权'
     : !broker.installed || !broker.verified ? '安装管理员代理' : '解锁管理员');
-  brokerSessionBtn.disabled = authorized;
+  setDisabled(brokerSessionBtn, authorized);
   brokerSessionBtn.classList.toggle('authorized', authorized);
-  brokerSessionBtn.title = authorized
-    ? '当前浏览器会话已授权管理员操作' : '输入密码，授权当前浏览器会话的管理员操作';
+  setAttr(brokerSessionBtn, 'title', authorized
+    ? '当前浏览器会话已授权管理员操作' : '输入密码，授权当前浏览器会话的管理员操作');
 }
 let migrationNotifiedConsolePid = null;
 
@@ -184,13 +184,24 @@ let pollTimer = null;
 let restartDeadlineTimer = null;
 const connectionFailures = new ConnectionFailureTracker(2);
 let stateRefreshDelayed = false;
-let stateStream = null;
-let stateStreamOpen = false;
-let streamConnectedAt = 0;
-let streamLastEventAt = 0;
-let streamRetryTimer = null;
-let streamRetryDelayMs = 0;
-let appliedStateVersion = 0;
+// 服务端重连后版本可归零，使用本页代次让旧请求及其健康探测同时失效。
+let refreshGeneration = 0;
+function resetObservationBaseline() {
+  suspendPortDiscovery();
+  resetFeedBaseline();
+}
+const { open: openStateStream, live: streamLive } = createStateStream({
+  onState: applySnapshot,
+  onFirstState: resetObservationBaseline,
+  onOpen() {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  },
+  onUnavailable() {
+    resetObservationBaseline();
+    schedulePoll(0);
+  },
+});
 
 async function controlPlaneReachable() {
   const controller = new AbortController();
@@ -211,6 +222,7 @@ async function controlPlaneReachable() {
 function poll(force = false) {
   if (document.hidden && !force) return Promise.resolve(false);
   if (pollPromise) return pollPromise;
+  const generation = refreshGeneration;
   const controller = new AbortController();
   pollController = controller;
   let timedOut = false;
@@ -225,12 +237,14 @@ function poll(force = false) {
         cache: 'no-store',
         signal: controller.signal,
       });
+      if (generation !== refreshGeneration) return false;
       if (!r.ok) {
         const error = new Error('HTTP ' + r.status);
         error.status = r.status;
         throw error;
       }
       const data = await r.json();
+      if (generation !== refreshGeneration) return false;
       /* 请求发出期间发生了写操作：这份快照是操作生效前的旧状态，
          丢弃并立即补一轮，避免卡片短暂回退到旧状态。 */
       if (epochAtStart !== currentMutationEpoch()) {
@@ -239,13 +253,14 @@ function poll(force = false) {
       }
       return applySnapshot(data);
     } catch (e) {
-      suspendPortDiscovery();
-      resetFeedBaseline();
+      if (generation !== refreshGeneration) return false;
+      resetObservationBaseline();
       if (e && e.name !== 'AbortError') console.error('状态刷新失败', e);
       /* 页面进入后台时主动取消请求，不把它误报成断连。 */
       if (!document.hidden || timedOut) {
         const denied = e.status === 401 || e.status === 403;
         const reachable = denied ? false : await controlPlaneReachable();
+        if (generation !== refreshGeneration) return false;
         const failureStatus = connectionFailures.recordFailure({
           controlPlaneReachable: reachable,
           authRejected: denied,
@@ -271,10 +286,7 @@ function poll(force = false) {
 /* 一份权威快照的落库：轮询与事件推送共用同一条路径。 */
 function applySnapshot(data) {
   reconcilePendingUiTheme(data);
-  if (state.restartingFrom) {
-    suspendPortDiscovery();
-    resetFeedBaseline();
-  }
+  if (document.hidden || state.restartingFrom) resetObservationBaseline();
   observePortDiscovery(data);
   notifyTaskCompletions(state.data, data);
   state.data = data;
@@ -295,126 +307,21 @@ function applySnapshot(data) {
   }
   render();
   promptForElevationSession(data);
+  refreshGeneration++;
   return true;
 }
 
-function streamSilent() {
-  return streamIsSilent({
-    now: Date.now(),
-    lastEventAt: streamLastEventAt,
-    connectedAt: streamConnectedAt,
-  });
-}
-
 /* 推送可用时不再安排固定频率轮询；轮询只在推送不可用时接管。 */
-function streamLive() {
-  return streamIsLive({
-    available: !!stateStream,
-    readyState: stateStream && stateStream.readyState,
-    opened: stateStreamOpen,
-    silent: streamSilent(),
-  });
-}
-
 function schedulePoll(delay) {
   clearTimeout(pollTimer);
   pollTimer = null;
   if (document.hidden) return;
-  const live = streamLive();
-  if (!live && stateStream && streamSilent()) {
-    /* 长连接静默：先退回轮询，再按退避重新建立推送通道。 */
-    closeStateStream();
-    scheduleStreamRetry();
-  }
-  const wait = delay === undefined ? nextPollDelay({ streamLive: live }) : delay;
+  const wait = delay === undefined ? nextPollDelay({ streamLive: streamLive() }) : delay;
   if (wait === null) return;
   pollTimer = setTimeout(async () => {
     await poll();
     schedulePoll();
   }, wait);
-}
-
-function closeStateStream() {
-  const source = stateStream;
-  stateStream = null;
-  stateStreamOpen = false;
-  streamLastEventAt = 0;
-  if (!source) return;
-  source.onerror = null;
-  try {
-    source.close();
-  } catch (error) {
-    /* 已经关闭的连接无需处理 */
-  }
-}
-
-function scheduleStreamRetry() {
-  clearTimeout(streamRetryTimer);
-  streamRetryDelayMs = Math.min(
-    streamRetryDelayMs ? streamRetryDelayMs * 2 : 5000, 60000);
-  streamRetryTimer = setTimeout(() => {
-    streamRetryTimer = null;
-    openStateStream(!document.hidden);
-  }, streamRetryDelayMs);
-}
-
-/* 长连接即“订阅状态变更”：服务端在订阅时立刻重算一份快照。 */
-function openStateStream(visible = !document.hidden) {
-  if (typeof EventSource !== 'function') return;
-  clearTimeout(streamRetryTimer);
-  streamRetryTimer = null;
-  closeStateStream();
-  /* 总控台重启后服务端版本会从头开始，重连时重新对齐。 */
-  appliedStateVersion = 0;
-  let source;
-  try {
-    source = new EventSource(stateStreamUrl(visible));
-  } catch (error) {
-    scheduleStreamRetry();
-    return;
-  }
-  stateStream = source;
-  stateStreamOpen = false;
-  streamConnectedAt = Date.now();
-  source.addEventListener('open', () => {
-    if (stateStream !== source) return;
-    /* EventSource 会在连接轮换后自动重连；服务端版本也可能随重启归零，
-       因此每次握手成功都重新对齐版本，避免后续事件被误判为旧帧。 */
-    appliedStateVersion = 0;
-    stateStreamOpen = true;
-    streamRetryDelayMs = 0;
-    streamConnectedAt = Date.now();
-    clearTimeout(pollTimer);
-    pollTimer = null;
-  });
-  source.addEventListener('state', event => {
-    if (stateStream !== source) return;
-    streamLastEventAt = Date.now();
-    const decoded = decodeStateEvent(
-      event.data, event.lastEventId, appliedStateVersion);
-    if (!decoded) return;
-    appliedStateVersion = decoded.version;
-    applySnapshot(decoded.state);
-  });
-  source.addEventListener('heartbeat', () => {
-    if (stateStream !== source) return;
-    /* 心跳证明连接仍可用；只有真正半死的连接才退回轮询。 */
-    streamLastEventAt = Date.now();
-  });
-  source.onerror = () => {
-    if (stateStream !== source) return;
-    if (source.readyState === 0) {
-      /* EventSource 会在 CONNECTING 状态自动重连；在真正 open 前继续
-         保留轮询兜底，避免持续重连时页面完全停止刷新。 */
-      stateStreamOpen = false;
-      schedulePoll(0);
-      return;
-    }
-    /* 服务端收尾、会话失效或代理不可用：退回轮询并退避重连。 */
-    closeStateStream();
-    schedulePoll(0);
-    scheduleStreamRetry();
-  };
 }
 
 /* 写操作后的调用方必须拿到一份真正晚于在途旧请求的新快照。 */
@@ -442,9 +349,9 @@ window.__commitMutation = mutation => commitMutationFeedback({
   refresh: refreshAfterMutation,
 });
 document.addEventListener('visibilitychange', () => {
+  refreshGeneration++;
+  resetObservationBaseline();
   if (document.hidden) {
-    suspendPortDiscovery();
-    resetFeedBaseline();
     clearTimeout(pollTimer);
     pollTimer = null;
     if (pollController) pollController.abort();
@@ -476,20 +383,20 @@ function stateHealthNotice(data) {
   });
 }
 function setConnected(ok, message = '') {
-  banner.dataset.connection = ok ? 'up' : 'down';
+  setAttr(banner, 'data-connection', ok ? 'up' : 'down');
   if (!ok) {
     if (!state.restartingFrom && !state.stopping) {
-      banner.textContent = message || DISCONNECTED_TEXT;
+      setText(banner, message || DISCONNECTED_TEXT);
     }
-    banner.classList.add('show');
-    banner.setAttribute('aria-hidden', 'false');
+    banner.classList.toggle('show', true);
+    setAttr(banner, 'aria-hidden', 'false');
     return;
   }
   if (state.restartingFrom || state.stopping) return;
   const notice = stateHealthNotice(state.data);
-  banner.textContent = notice || DISCONNECTED_TEXT;
+  setText(banner, notice || DISCONNECTED_TEXT);
   banner.classList.toggle('show', !!notice);
-  banner.setAttribute('aria-hidden', String(!notice));
+  setAttr(banner, 'aria-hidden', !notice);
 }
 function consoleLifecycleSupported() {
   return hasCapability('restart_console');
@@ -505,19 +412,21 @@ function render() {
   setText(restartConsoleLabel, !lifecycleSupported ? '不可用' : state.restartingFrom
     ? '重启中' : restartSupported ? '重启' : '启用');
   setText(stopConsoleLabel, !lifecycleSupported ? '不可用' : state.stopping ? '停止中' : '停止');
-  restartConsoleBtn.disabled = !lifecycleSupported || !!state.restartingFrom || state.stopping;
-  stopConsoleBtn.disabled = !lifecycleSupported || !!state.restartingFrom || state.stopping;
+  const disabled = !lifecycleSupported || !!state.restartingFrom || state.stopping;
+  setDisabled(restartConsoleBtn, disabled);
+  setDisabled(stopConsoleBtn, disabled);
   restartConsoleBtn.classList.toggle('needs-activation', !restartSupported);
   restartConsoleBtn.classList.toggle('restarting', !!state.restartingFrom);
   const unavailableTitle = platformPresentation().lifecycleNotice;
-  restartConsoleBtn.setAttribute('aria-label', !lifecycleSupported
+  setAttr(restartConsoleBtn, 'aria-label', !lifecycleSupported
     ? unavailableTitle : restartSupported ? '重启总控台' : '启用一键重启');
-  restartConsoleBtn.title = !lifecycleSupported ? unavailableTitle : restartSupported
+  setAttr(restartConsoleBtn, 'title', !lifecycleSupported ? unavailableTitle : restartSupported
     ? '重启总控台 · PID ' + consolePid +
       (state.data.consoleCwd ? ' · ' + state.data.consoleCwd : '')
-    : '当前是旧版后台，点击查看启用方法';
-  stopConsoleBtn.setAttribute('aria-label', lifecycleSupported ? '停止总控台' : unavailableTitle);
-  stopConsoleBtn.title = lifecycleSupported ? '停止总控台' : unavailableTitle;
+    : '当前是旧版后台，点击查看启用方法');
+  const stopTitle = lifecycleSupported ? '停止总控台' : unavailableTitle;
+  setAttr(stopConsoleBtn, 'aria-label', stopTitle);
+  setAttr(stopConsoleBtn, 'title', stopTitle);
   const apps = state.data.apps || [];
   const runningApps = apps.filter(a => a.running).length;
   const mineCount = (state.data.services || [])
@@ -566,7 +475,7 @@ restartConsoleBtn.addEventListener('click', () => {
       suspendPortDiscovery();
       state.restartingFrom = consolePid;
       banner.dataset.connection = 'down';
-      banner.textContent = '总控台正在重新启动，页面会自动恢复…';
+      setText(banner, '总控台正在重新启动，页面会自动恢复…');
       banner.classList.add('show');
       banner.setAttribute('aria-hidden', 'false');
       render();
@@ -611,7 +520,7 @@ stopConsoleBtn.addEventListener('click', () => {
       }
       state.stopping = true;
       banner.dataset.connection = 'down';
-      banner.textContent = '总控台正在停止…' + platformPresentation().launchInstruction;
+      setText(banner, '总控台正在停止…' + platformPresentation().launchInstruction);
       banner.classList.add('show');
       banner.setAttribute('aria-hidden', 'false');
       render();
@@ -622,7 +531,7 @@ stopConsoleBtn.addEventListener('click', () => {
         render();
         return;
       }
-      banner.textContent = '总控台已停止。' + platformPresentation().launchInstruction;
+      setText(banner, '总控台已停止。' + platformPresentation().launchInstruction);
     },
   });
 });

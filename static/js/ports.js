@@ -49,8 +49,14 @@ export function configuredPort(app) {
 }
 
 export function actualPorts(app) {
+  const ports = app && app.ports;
+  if (!Array.isArray(ports) || !ports.length) return [];
+  if (ports.length === 1) {
+    const port = normalizePort(ports[0]);
+    return port ? [port] : [];
+  }
   const seen = new Set();
-  for (const value of (app && Array.isArray(app.ports) ? app.ports : [])) {
+  for (const value of ports) {
     const port = normalizePort(value);
     if (port) seen.add(port);
   }
@@ -58,18 +64,17 @@ export function actualPorts(app) {
 }
 
 export function hasPortMismatch(app) {
+  if (!app || !app.running || app.listening !== false) return false;
   const configured = configuredPort(app);
+  if (!configured) return false;
   const actual = actualPorts(app);
-  return !!(app && app.running && configured && app.listening === false
-    && actual.length && !actual.includes(configured));
+  return actual.length > 0 && !actual.includes(configured);
 }
 
 export function preferredOpenPort(app) {
   const configured = configuredPort(app);
-  const actual = actualPorts(app);
-  if (hasPortMismatch(app)) return actual[0] || null;
-  if (configured && (!app || !app.running || app.listening !== false)) return configured;
-  return actual[0] || configured;
+  if (configured && (!app.running || app.listening !== false)) return configured;
+  return actualPorts(app)[0] || configured;
 }
 
 export function displayedPorts(app) {

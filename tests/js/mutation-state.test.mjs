@@ -381,9 +381,12 @@ test('启动反馈的卡片状态由权威快照覆盖', () => {
 
   const app = readFileSync(
     new URL('../../static/app.js', import.meta.url), 'utf8');
+  const refresh = readFileSync(
+    new URL('../../static/js/refresh.js', import.meta.url), 'utf8');
   /* 推送与轮询都必须走同一条权威落库路径，乐观状态才会被覆盖。 */
-  assert.match(app, /source\.addEventListener\('state'[\s\S]*applySnapshot\(decoded\.state\)/);
-  assert.match(app, /source\.addEventListener\('heartbeat'[\s\S]*streamLastEventAt = Date\.now\(\)/);
+  assert.match(app, /createStateStream\(\{\s*onState: applySnapshot,/);
+  assert.match(refresh, /addEventListener\('state'[\s\S]*onState\(decoded\.state\)/);
+  assert.match(refresh, /addEventListener\('heartbeat'[\s\S]*lastActivity = host\.Date\.now\(\)/);
   assert.match(app, /return applySnapshot\(data\)/);
   assert.match(app, /function refreshAfterMutation\(\)[\s\S]*if \(streamLive\(\)\) return true/);
 });

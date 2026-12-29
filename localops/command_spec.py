@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 from collections.abc import Mapping, Sequence
-
+from functools import cache, cached_property, lru_cache, partial
 
 COMMAND_SPEC_VERSION = 1
 COMMAND_SPEC_KEYS = (
@@ -25,6 +25,9 @@ COMMAND_SPEC_KEYS = (
 )
 COMMAND_MODES = frozenset(("direct", "cmd", "powershell", "legacy-posix"))
 WINDOWS_PATHEXT_DEFAULT = (".COM", ".EXE", ".BAT", ".CMD")
+# Bound transient PATH candidates when many different executables are missing.
+# The final resolution for each (executable, cwd) lasts for the entire frame.
+SNAPSHOT_FILE_PROBE_LIMIT = 256
 
 
 class CommandSpecError(ValueError):
@@ -231,6 +234,20 @@ def resolve_windows_executable(
     cwd: str | None = None,
 ) -> str | None:
     """Resolve a Windows executable from explicit PATH/PATHEXT without running it."""
+    return _resolve_windows_executable(
+        executable, env=env, cwd=cwd, isfile=os.path.isfile,
+    )
+
+
+def _windows_directory_key(directory):
+    if not is_local_windows_path(directory):
+        return None
+    return os.path.normcase(os.path.abspath(directory))
+
+
+def _resolve_windows_executable(
+    executable, *, env, cwd, isfile, directory_key=_windows_directory_key,
+):
     if (not isinstance(executable, str) or not executable.strip()
             or not is_local_windows_path(executable)
             or (cwd is not None and not is_local_windows_path(cwd))):
@@ -254,7 +271,7 @@ def resolve_windows_executable(
         if not suffix:
             base_names = [base + ext for ext in _windows_pathext(environment)] + [base]
         for candidate in base_names:
-            if os.path.isfile(candidate):
+            if isfile(candidate):
                 return os.path.abspath(candidate)
         return None
 
@@ -264,15 +281,13 @@ def resolve_windows_executable(
     directories.extend((environment.get("PATH") or "").split(os.pathsep))
     checked: set[str] = set()
     for directory in directories:
-        if not directory or not is_local_windows_path(directory):
-            continue
-        key = os.path.normcase(os.path.abspath(directory))
-        if key in checked:
+        key = directory_key(directory)
+        if key is None or key in checked:
             continue
         checked.add(key)
         for name in names:
             candidate = os.path.join(directory, name)
-            if os.path.isfile(candidate):
+            if isfile(candidate):
                 return os.path.abspath(candidate)
     return None
 
@@ -567,18 +582,57 @@ def _issue(
     }
 
 
+class PreflightProbes:
+    """Read-only observations local to one display frame or one live check.
+
+    Cache file and lookup facts, never validation decisions or argument lists.
+    Wrappers belong to this instance so no global cache can retain old probes.
+    """
+
+    def __init__(self, *, env=None, launch_path=None, snapshot=False):
+        self.environment = _environment(env)
+        if snapshot:
+            self.environment = {
+                key: value for key in ("PATH", "PATHEXT", "COMSPEC", "SystemRoot", "SYSTEMROOT")
+                if (value := self.environment.get(key)) is not None
+            }
+
+        def scoped(read):
+            return cache(read) if snapshot else read
+
+        self.isdir = scoped(os.path.isdir)
+        self.isfile = (
+            lru_cache(maxsize=SNAPSHOT_FILE_PROBE_LIMIT)(os.path.isfile)
+            if snapshot else os.path.isfile
+        )
+        self.access = scoped(os.access)
+        self.which = scoped(shutil.which)
+        self.launch_path = scoped(launch_path) if launch_path is not None else None
+        self._resolve_windows = scoped(partial(
+            _resolve_windows_executable, env=self.environment, isfile=self.isfile,
+            directory_key=scoped(_windows_directory_key),
+        ))
+
+    def resolve_windows(self, executable, *, cwd):
+        # Malformed imported folders can be lists or dictionaries, not cache keys.
+        if cwd is not None and not isinstance(cwd, str):
+            return None
+        return self._resolve_windows(executable, cwd=cwd)
+
+
 def _shell_path(
     mode: str,
-    environment: Mapping[str, str],
+    probes: PreflightProbes,
     cwd: str | None,
 ) -> str | None:
+    environment = probes.environment
     if mode == "cmd":
         comspec = environment.get("COMSPEC")
         if (comspec and is_local_windows_path(comspec)
-                and os.path.isfile(comspec)):
+                and probes.isfile(comspec)):
             return os.path.abspath(comspec)
-        return resolve_windows_executable("cmd.exe", env=environment, cwd=cwd)
-    found = resolve_windows_executable("powershell.exe", env=environment, cwd=cwd)
+        return probes.resolve_windows("cmd.exe", cwd=cwd)
+    found = probes.resolve_windows("powershell.exe", cwd=cwd)
     if found:
         return found
     system_root = environment.get("SystemRoot") or environment.get("SYSTEMROOT")
@@ -586,22 +640,22 @@ def _shell_path(
         fallback = os.path.join(
             system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
         )
-        if os.path.isfile(fallback):
+        if probes.isfile(fallback):
             return os.path.abspath(fallback)
     return None
 
 
 def _resolve_non_windows_executable(
     executable: str,
-    environment: Mapping[str, str],
+    probes: PreflightProbes,
     cwd: str | None,
 ) -> str | None:
     if os.path.dirname(executable):
         path = executable if os.path.isabs(executable) else os.path.join(
             cwd or os.getcwd(), executable
         )
-        return os.path.abspath(path) if os.path.isfile(path) else None
-    return shutil.which(executable, path=environment.get("PATH"))
+        return os.path.abspath(path) if probes.isfile(path) else None
+    return probes.which(executable, path=probes.environment.get("PATH"))
 
 
 def static_preflight(
@@ -626,11 +680,15 @@ def static_preflight(
             )],
         }
 
+    return _static_preflight(normalized, cwd, platform_name, PreflightProbes(env=env))
+
+
+def _static_preflight(normalized, cwd, platform_name, probes):
     issues = []
     cwd_ok = cwd is None or (
         isinstance(cwd, str)
         and (platform_name != "windows" or is_local_windows_path(cwd))
-        and os.path.isdir(cwd)
+        and probes.isdir(cwd)
     )
     if not cwd_ok:
         issues.append(_issue(
@@ -649,31 +707,28 @@ def static_preflight(
             "issues": issues,
         }
 
-    environment = _environment(env)
     executable = normalized["executable"]
-    if platform_name == "windows" and mode in ("cmd", "powershell"):
-        if not _shell_path(mode, environment, cwd):
-            issues.append(_issue(
-                "runtime-missing",
-                "找不到命令运行时",
-                f"PATH 中找不到 {normalized['shell']}。",
-                "安装对应运行时，或修改命令配置。",
-                "edit-command",
-            ))
+    if (platform_name == "windows" and mode in ("cmd", "powershell")
+            and not _shell_path(mode, probes, cwd)):
+        issues.append(_issue(
+            "runtime-missing",
+            "找不到命令运行时",
+            f"PATH 中找不到 {normalized['shell']}。",
+            "安装对应运行时，或修改命令配置。",
+            "edit-command",
+        ))
 
     if executable is not None and cwd_ok:
         if platform_name == "windows":
             resolved = None
             if cwd and not ntpath.dirname(str(executable)):
                 local = os.path.join(cwd, str(executable))
-                if os.path.isfile(local):
+                if probes.isfile(local):
                     resolved = os.path.abspath(local)
-            resolved = resolved or resolve_windows_executable(
-                str(executable), env=environment, cwd=cwd
-            )
+            resolved = resolved or probes.resolve_windows(str(executable), cwd=cwd)
         else:
             resolved = _resolve_non_windows_executable(
-                str(executable), environment, cwd
+                str(executable), probes, cwd
             )
         if not resolved:
             issues.append(_issue(
@@ -706,6 +761,28 @@ def static_preflight(
     }
 
 
+class CommandInspection:
+    """A single card's normalized spec and its lazily evaluated path checks."""
+
+    def __init__(self, spec, cwd, platform_name, *, probes=None):
+        self.spec = normalize_command_spec(spec)
+        self.cwd = cwd
+        self.platform_name = platform_name
+        self._probes = probes
+
+    @cached_property
+    def health(self):
+        return _static_preflight(
+            self.spec, self.cwd, self.platform_name, self._probes or PreflightProbes(),
+        )
+
+    def compatibility(self):
+        policy = _compatibility_policy(self.spec, self.platform_name)
+        if policy is not None:
+            return policy
+        return _compatibility_from_health(self.health)
+
+
 def platform_compatibility(
     spec: object,
     cwd: str | None = None,
@@ -713,7 +790,7 @@ def platform_compatibility(
 ) -> dict[str, object]:
     """Classify a spec using the stable compatibility response shape."""
     try:
-        normalized = normalize_command_spec(spec)
+        inspection = CommandInspection(spec, cwd, platform_name)
     except CommandSpecError as exc:
         return {
             "status": "blocked",
@@ -723,6 +800,10 @@ def platform_compatibility(
             }],
         }
 
+    return inspection.compatibility()
+
+
+def _compatibility_policy(normalized, platform_name):
     mode = normalized["mode"]
     if mode == "legacy-posix" and not str(normalized["text"]).strip():
         return {
@@ -758,7 +839,10 @@ def platform_compatibility(
                 "message": "Review this Windows-specific command for the target platform.",
             }],
         }
-    health = static_preflight(normalized, cwd, platform_name)
+    return None
+
+
+def _compatibility_from_health(health):
     if health["status"] == "ok":
         return {"status": "ready", "reasons": []}
     if health["status"] == "unknown":

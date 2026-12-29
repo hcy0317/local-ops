@@ -37,13 +37,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from localops.platform.contracts import (
     ElevatedTaskResult,
     LaunchRequest,
+    PlatformIssue,
     PlatformScanError,
     RuntimeIdentity,
     ScanStatus,
 )
+from localops.observation_cache import ObservationCache
 from localops.platform.loader import load_platform
 from localops.command_spec import (
+    CommandInspection,
     CommandSpecError,
+    PreflightProbes,
     command_spec_for_executable,
     command_spec_for_script,
     direct_command_spec,
@@ -75,10 +79,23 @@ from localops.elevation_broker import (
     new_password_record,
     normalize_elevated_task_command_spec,
 )
+from localops.state_observations import (
+    ListenerIndex,
+    ProcessObservations,
+    ProgramMatches,
+    ProgramObservations,
+    conflicts_with_loopback,
+    listener_open_host,
+    match_program,
+    pids_at_port,
+    valid_creation_time,
+)
 from localops.state_events import (
     HEARTBEAT_SEC as STATE_HEARTBEAT_SEC,
     STREAM_MAX_SEC as STATE_STREAM_MAX_SEC,
     StateBroadcaster,
+    StateEventFrames,
+    encode_state_event,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -210,11 +227,11 @@ def _begin_platform_scan_cycle():
     _PLATFORM_SCAN_STATE.issues = []
 
 
-def _record_platform_issues(status, issues):
+def _record_platform_issues(status, issues, *, require_complete=False):
     current = getattr(_PLATFORM_SCAN_STATE, "issues", None)
     if current is not None:
         current.extend(issue for issue in issues if issue not in current)
-    if status is ScanStatus.FAILED:
+    if status is ScanStatus.FAILED or (require_complete and status is not ScanStatus.OK):
         raise PlatformScanError(issues)
 
 
@@ -813,7 +830,11 @@ def inspect_windows_runtime(app):
             "members": (),
             "verified": False,
         }
+    return _windows_runtime_state(native, inspection)
 
+
+def _windows_runtime_state(native, inspection):
+    """Interpret one observation. Control operations always collect their own."""
     raw_status = getattr(inspection, "status", None) or "unknown"
     status_map = {
         "prepared": "starting",
@@ -1053,6 +1074,7 @@ class Config:
             [str(force_read_only_reason)] if force_read_only_reason else []
         )
         self._data = self._load()
+        self._apps_by_id = None
 
     @staticmethod
     def _payload(data):
@@ -1232,6 +1254,32 @@ class Config:
         with self._lock:
             return json.loads(json.dumps(self._data, ensure_ascii=False))
 
+    @property
+    def schema_version(self):
+        with self._lock:
+            return self._data["schemaVersion"]
+
+    def app_snapshots(self, select):
+        """Copy only matching cards. A selector must be pure and perform no I/O."""
+        with self._lock:
+            apps = [app for app in self._data["apps"] if select(app)]
+            return json.loads(json.dumps(apps, ensure_ascii=False)) if apps else []
+
+    def app_snapshot(self, app_id):
+        """Read the current card under the config lock, copying only that card."""
+        with self._lock:
+            if self._apps_by_id is None:
+                index = {}
+                for app in self._data["apps"]:
+                    # Preserve find_app's first match for duplicate imported ids.
+                    key = app.get("id")
+                    if isinstance(key, str):
+                        index.setdefault(key, app)
+                self._apps_by_id = index
+            app = (self._apps_by_id.get(app_id) if isinstance(app_id, str)
+                   else find_app(self._data, app_id))
+            return json.loads(json.dumps(app, ensure_ascii=False)) if app else None
+
     def health_info(self):
         with self._lock:
             return {
@@ -1246,21 +1294,24 @@ class Config:
         with self._lock:
             if not self._writable:
                 raise OSError("配置处于只读保护状态，请先恢复配置或权限")
-            previous = json.loads(json.dumps(self._data, ensure_ascii=False))
-            try:
-                result = fn(self._data)
-                payload = self._payload(self._data)
-                previous_payload = self._payload(previous)
-                # 先保存上一份良好内容，再替换主文件。
-                if not self._write_atomic(
-                        self._path + ".bak", previous_payload):
-                    raise OSError("配置备份权限验证失败")
-                self._write_atomic(self._path, payload)
-                invalidate_state_cache()
-                return result
-            except Exception:
-                self._data = previous
-                raise
+            return self._commit_locked(fn)
+
+    def _commit_locked(self, fn):
+        """Commit an in-place edit. Both rollback and success invalidate the index."""
+        previous = json.loads(json.dumps(self._data, ensure_ascii=False))
+        try:
+            result = fn(self._data)
+            payload = self._payload(self._data)
+            if not self._write_atomic(self._path + ".bak", self._payload(previous)):
+                raise OSError("配置备份权限验证失败")
+            self._write_atomic(self._path, payload)
+            invalidate_state_cache()
+            return result
+        except Exception:
+            self._data = previous
+            raise
+        finally:
+            self._apps_by_id = None
 
     def mutate_app_if_generation(self, app_id, expected_generation, fn):
         """Apply one app mutation only when its runtime generation still matches.
@@ -1278,20 +1329,8 @@ class Config:
             actual_generation = runtime_generation(target)
             if actual_generation != expected_generation:
                 return "mismatch", None, actual_generation
-            previous = json.loads(json.dumps(self._data, ensure_ascii=False))
-            try:
-                result = fn(self._data, target)
-                payload = self._payload(self._data)
-                previous_payload = self._payload(previous)
-                if not self._write_atomic(
-                        self._path + ".bak", previous_payload):
-                    raise OSError("配置备份权限验证失败")
-                self._write_atomic(self._path, payload)
-                invalidate_state_cache()
-                return "applied", result, runtime_generation(target)
-            except Exception:
-                self._data = previous
-                raise
+            result = self._commit_locked(lambda data: fn(data, target))
+            return "applied", result, runtime_generation(target)
 
     def replace_if_hash(self, expected_hash, replacement):
         """Atomically replace the full config only if its normalized hash matches."""
@@ -1339,6 +1378,8 @@ class Config:
             except Exception:
                 self._data = previous
                 raise
+            finally:
+                self._apps_by_id = None
 
     def _write_atomic(self, path, payload):
         _ensure_private_dir(os.path.dirname(path) or ".")
@@ -1428,10 +1469,10 @@ def _to_float(tok, default=0.0):
         return default
 
 
-def scan_listeners():
+def scan_listeners(*, require_complete=False):
     """Return native listener data while preserving scan failures."""
     snapshot = PLATFORM.scan_listeners()
-    _record_platform_issues(snapshot.status, snapshot.issues)
+    _record_platform_issues(snapshot.status, snapshot.issues, require_complete=require_complete)
     return snapshot.listeners
 
 
@@ -1493,74 +1534,25 @@ def app_bind_is_loopback_only(app) -> bool:
     return found
 
 
-def _non_loopback_listener(host):
-    if not isinstance(host, str):
-        return False
-    try:
-        address = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
-    except ValueError:
-        return False
-    if getattr(address, "ipv4_mapped", None) is not None:
-        address = address.ipv4_mapped
-    return not address.is_loopback and not address.is_unspecified
-
-
 def port_conflict_pids(listeners, port, app=None, exclude_pids=()) -> list[int]:
     """Unknown, wildcard and address-less listeners must still block startup."""
-    pids = [pid for pid, listening_port in listeners
-            if listening_port == port and pid not in exclude_pids]
-    if (not pids or not isinstance(listeners, dict) or app is None
-            or not app_bind_is_loopback_only(app)):
+    pids = [pid for pid in pids_at_port(listeners, port) if pid not in exclude_pids]
+    if not pids or app is None or not app_bind_is_loopback_only(app):
         return pids
-    conflicts = []
-    for pid in pids:
-        hosts = listeners[pid, port]
-        if isinstance(hosts, str):
-            hosts = (hosts,)
-        if not hosts or not all(_non_loopback_listener(host) for host in hosts):
-            conflicts.append(pid)
-    return conflicts
+    return [pid for pid in pids if conflicts_with_loopback(listeners, pid, port)]
 
 
-def listener_open_host(listeners, port, pids=None):
-    """返回浏览器访问监听端口时应使用的本地主机名。
-
-    macOS 上有些开发服务器只绑定 IPv6 回环 ``::1``；这时
-    ``127.0.0.1`` 会直接拒绝连接，而 ``localhost`` 能正确解析到它。
-    对旧测试/旧调用传入的 set 快照则保持原来的 IPv4 默认值。
-    """
-    if not isinstance(listeners, dict):
-        return "127.0.0.1"
-    allowed_pids = set(pids) if pids is not None else None
-    hosts = set()
-    for (pid, listening_port), values in listeners.items():
-        if listening_port != port or (
-                allowed_pids is not None and pid not in allowed_pids):
-            continue
-        if isinstance(values, str):
-            hosts.add(values)
-        elif isinstance(values, (set, list, tuple)):
-            hosts.update(value for value in values if isinstance(value, str))
-    normalized = {host.strip("[]").casefold() for host in hosts if host}
-    ipv4_capable = any(
-        host in ("*", "0.0.0.0") or host.startswith("127.")
-        for host in normalized)
-    ipv6_loopback_only = bool(normalized) and not ipv4_capable and all(
-        host in ("::", "::1", "localhost") for host in normalized)
-    return "localhost" if ipv6_loopback_only else "127.0.0.1"
-
-
-def ps_snapshot(pids=None, with_uid=True):
+def ps_snapshot(pids=None, with_uid=True, *, require_complete=False):
     snapshot = PLATFORM.process_snapshot(
         None if pids is None else set(pids), with_owner=with_uid,
     )
-    _record_platform_issues(snapshot.status, snapshot.issues)
+    _record_platform_issues(snapshot.status, snapshot.issues, require_complete=require_complete)
     return snapshot.processes
 
 
-def lsof_cwds(pids):
+def lsof_cwds(pids, *, require_complete=False):
     snapshot = PLATFORM.process_cwds(set(pids))
-    _record_platform_issues(snapshot.status, snapshot.issues)
+    _record_platform_issues(snapshot.status, snapshot.issues, require_complete=require_complete)
     return snapshot.cwds
 
 
@@ -1730,37 +1722,95 @@ def attribute_origin(pid, table):
     return candidate
 
 
-def build_services(cfg, groups=None):
+def _display_process_details(component, read, pids):
+    """A missing cwd or origin is not evidence that the listener has gone."""
+    if not pids:
+        return {}
+    try:
+        return read(pids)
+    except (PlatformScanError, OSError) as exc:
+        issues = exc.issues if isinstance(exc, PlatformScanError) else ()
+        if not any(issue.degrades for issue in issues):
+            issues += (PlatformIssue(component, "scan_failed", str(exc)),)
+        _record_platform_issues(ScanStatus.PARTIAL, issues)
+        return {}
+
+
+def _observe_processes(apps, listeners, groups, *, monitor):
+    """Collect one consistent set of display facts for both views in this build."""
+    index = ListenerIndex(listeners)
+    requested = set(index.by_pid) if monitor else {
+        pid for app in apps for pid in index.pids_for(app.get("port"))
+    }
+    runtime_states = {}
+    legacy = {}
+    if PLATFORM.name == "windows":
+        read_listeners = getattr(PLATFORM, "display_processes", None)
+        if requested and callable(read_listeners):
+            snapshot = read_listeners(requested)
+            _record_platform_issues(snapshot.status, snapshot.issues)
+            processes = snapshot.processes
+        else:
+            processes = ps_snapshot(requested) if requested else {}
+        runtime_states = {
+            app["id"]: inspect_windows_runtime(app) for app in apps
+            if not scheduled_task_path(app) and not docker_resource(app)
+            and not elevated_favorite(app) and not elevated_task(app)
+        }
+        managed = {
+            app_id: list(state["members"])
+            for app_id, state in runtime_states.items()
+            if state["verified"] and state["status"] in ("running", "stopping")
+        }
+    else:
+        managed, processes, _ = managed_process_index(
+            apps, groups, include_pids=requested)
+    # An occupied port alone does not authorize reading a process directory.
+    cwd_pids = {
+        pid for pid in requested
+        if pid != SELF_PID and process_owned_by_current(processes.get(pid))
+    }
+    cwds = _display_process_details("process_cwds", lsof_cwds, cwd_pids)
+    if PLATFORM.name != "windows":
+        for app in apps:
+            if managed.get(app["id"]) or not (app.get("lastPid") or app.get("attached")):
+                continue
+            pid = legacy_managed_pid(app, index, processes, cwds)
+            if pid:
+                legacy[app["id"]] = pid
+    claims = {**managed, **{key: [pid] for key, pid in legacy.items()}}
+    owners = listener_app_owners(
+        apps, listeners, processes, cwds, managed_override=claims)
+    return ProcessObservations(
+        index, processes, cwds, managed, legacy, owners, runtime_states)
+
+
+def build_services(cfg, groups=None, observations=None):
     """返回 (services, listeners)。只含当前用户进程，排除控制台自身。"""
-    listeners = scan_listeners()
-    snap = ps_snapshot({pid for pid, _ in listeners}, with_uid=True)
-    mine_pids = [pid for pid, _ in listeners
-                 if pid != SELF_PID and pid in snap
-                 and process_owned_by_current(snap[pid])]
-    cwds = lsof_cwds(mine_pids)
-    origin_table = origin_snapshot(mine_pids) if mine_pids else {}
+    if observations is None:
+        observations = _observe_processes(
+            cfg.get("apps") or [], scan_listeners(), groups, monitor=True)
+    listeners = observations.index.listeners
+    snap = observations.processes
+    cwds = observations.cwds
+    mine_pids = {pid for pid in observations.index.by_pid
+                 if pid != SELF_PID and process_owned_by_current(snap.get(pid))}
+    origin_table = _display_process_details("process_parents", origin_snapshot, mine_pids)
 
     hidden = set(cfg.get("hidden") or [])
     pinned = set(cfg.get("pinned") or [])
     promoted = set(cfg.get("promoted") or [])
-    # “配置了相同端口”不代表“拥有当前监听进程”。只有 run token / 进程组
-    # 校验通过（或严格命中旧版身份）的进程才关联启动台卡片。
-    app_by_pid = listener_app_owners(
-        cfg.get("apps") or [], listeners, snap, cwds, groups)
-
     services = []
     for pid, port in sorted(listeners, key=lambda x: (x[1], x[0])):
-        if pid == SELF_PID:
+        if pid not in mine_pids:
             continue
-        info = snap.get(pid)
-        if not process_owned_by_current(info):
-            continue
+        info = snap[pid]
         comm = info.get("comm") or ""
         args = info.get("args") or comm
         name = os.path.basename(comm) if comm else "?"
         key = "%s:%d" % (name, port)
         cwd = cwds.get(pid)
-        app = app_by_pid.get(pid)
+        app = observations.owners.get(pid)
         services.append({
             "key": key,
             # key 保持 name:port 以兼容既有隐藏/置顶配置；instanceKey 用于
@@ -1781,8 +1831,7 @@ def build_services(cfg, groups=None):
     return services, listeners
 
 
-def build_watched(keywords):
-    """关注进程：每个 PID 只返回一次，并合并它命中的全部关键字。"""
+def _watch_terms(keywords):
     normalized = []
     seen_keywords = set()
     for keyword in (keywords or []):
@@ -1794,11 +1843,18 @@ def build_watched(keywords):
             continue
         seen_keywords.add(lowered)
         normalized.append((keyword, lowered))
+    return normalized
+
+
+def build_watched(keywords, *, snapshot=None):
+    """关注进程：每个 PID 只返回一次，并合并它命中的全部关键字。"""
+    normalized = _watch_terms(keywords)
     if not normalized:
         return []
-    snapshot = PLATFORM.processes_matching_keywords(
-        [keyword for keyword, _ in normalized]
-    )
+    if snapshot is None:
+        snapshot = PLATFORM.processes_matching_keywords(
+            [keyword for keyword, _ in normalized]
+        )
     _record_platform_issues(snapshot.status, snapshot.issues)
     snap = snapshot.processes
     result = []
@@ -1822,10 +1878,10 @@ def build_watched(keywords):
     return result
 
 
-def pgid_members_map():
+def pgid_members_map(*, require_complete=False):
     """Return {group_id: [pid, ...]} from the native adapter."""
     snapshot = PLATFORM.process_groups()
-    _record_platform_issues(snapshot.status, snapshot.issues)
+    _record_platform_issues(snapshot.status, snapshot.issues, require_complete=require_complete)
     result = {}
     for group_id, info in snapshot.processes.items():
         members = info.get("members")
@@ -1842,7 +1898,7 @@ def _managed_candidates(app, groups):
     return set(groups.get(pgid, []))
 
 
-def managed_process_index(apps, groups=None):
+def managed_process_index(apps, groups=None, *, include_pids=(), require_complete=False):
     """批量校验应用的受控进程，返回 (appId -> [pid], ps, groups)。
 
     必须同时满足：属于记录的进程组、属于当前用户、argv 中带本次启动的
@@ -1853,14 +1909,15 @@ def managed_process_index(apps, groups=None):
             app.get("runToken")
             and isinstance(app.get("lastPgid") or app.get("lastPid"), int)
             for app in apps)
-        groups = pgid_members_map() if needs_groups else {}
+        groups = pgid_members_map(require_complete=require_complete) if needs_groups else {}
     candidates = {}
-    all_pids = set()
+    # Optional listener PIDs share the ps read, never the ownership proof.
+    all_pids = set(include_pids)
     for app in apps:
         pids = _managed_candidates(app, groups)
         candidates[app.get("id")] = pids
         all_pids.update(pids)
-    snap = ps_snapshot(all_pids, with_uid=True) if all_pids else {}
+    snap = ps_snapshot(all_pids, require_complete=require_complete) if all_pids else {}
     result = {}
     for app in apps:
         token = app.get("runToken")
@@ -1875,12 +1932,12 @@ def managed_process_index(apps, groups=None):
     return result, snap, groups
 
 
-def managed_pids(app, groups=None):
-    index, _, _ = managed_process_index([app], groups)
+def managed_pids(app, groups=None, *, require_complete=False):
+    index, _, _ = managed_process_index([app], groups, require_complete=require_complete)
     return index.get(app.get("id"), [])
 
 
-def legacy_managed_pid(app, listeners=None, snap=None, cwds=None):
+def legacy_managed_pid(app, listeners=None, snap=None, cwds=None, *, require_complete=False):
     """识别升级前身份或用户明确认领的外部监听进程。
 
     普通旧数据仍只接受原 lastPid。明确 ``attached`` 的卡片允许监听子进程
@@ -1896,9 +1953,8 @@ def legacy_managed_pid(app, listeners=None, snap=None, cwds=None):
             or not isinstance(expected_cwd, str) or not expected_cwd):
         return None
     if listeners is None:
-        listeners = scan_listeners()
-    port_pids = {pid for pid, listening_port in listeners
-                 if listening_port == port}
+        listeners = scan_listeners(require_complete=require_complete)
+    port_pids = set(pids_at_port(listeners, port))
     if not app.get("attached"):
         if not isinstance(recorded_pid, int) or recorded_pid <= 0:
             return None
@@ -1906,9 +1962,10 @@ def legacy_managed_pid(app, listeners=None, snap=None, cwds=None):
     if not port_pids:
         return None
     if snap is None:
-        snap = ps_snapshot(port_pids, with_uid=True)
+        snap = ps_snapshot(port_pids, require_complete=require_complete)
     if cwds is None:
-        cwds = lsof_cwds(port_pids)
+        owned = {pid for pid in port_pids if process_owned_by_current(snap.get(pid))}
+        cwds = lsof_cwds(owned, require_complete=require_complete) if owned else {}
     matches = []
     for pid in sorted(port_pids):
         if not process_owned_by_current(snap.get(pid)):
@@ -2106,7 +2163,7 @@ def keep_alive_resource_key(app):
 
 def set_keep_alive_desired(cfg, app_id, desired, expected_generation=None):
     """Persist user run intent before lifecycle control crosses the OS boundary."""
-    current = find_app(cfg.snapshot(), app_id)
+    current = cfg.app_snapshot(app_id)
     if current is None or current.get("keepAlive") is not True:
         return "applied", False
 
@@ -2129,106 +2186,55 @@ def set_keep_alive_desired(cfg, app_id, desired, expected_generation=None):
     return "applied", bool(changed)
 
 
-def _program_args_match(expected_args, command_line):
-    args = expected_args if isinstance(expected_args, list) else []
-    if not args:
-        return True
-    if not isinstance(command_line, str) or not command_line.strip():
-        return False
-    expected_tail = subprocess.list2cmdline(args).casefold()
-    actual = command_line.strip().casefold()
-    return actual.endswith(" " + expected_tail)
+def _program_spec(app):
+    """Only a normalized direct local EXE is eligible for observation."""
+    try:
+        spec = normalize_command_spec(app.get("commandSpec"))
+    except CommandSpecError:
+        return None
+    executable = spec["executable"]
+    if (spec["mode"] == "direct" and is_local_windows_path(executable)
+            and ntpath.isabs(executable) and executable.casefold().endswith(".exe")):
+        return spec
+    return None
 
 
-def _program_executable_matches(
-        configured, candidate, expected_args=None, command_line=None):
-    if not isinstance(configured, str) or not isinstance(candidate, str):
-        return False
-    configured = ntpath.normcase(ntpath.normpath(configured))
-    candidate = ntpath.normcase(ntpath.normpath(candidate))
-    if not ntpath.isabs(configured) or not ntpath.isabs(candidate):
-        return False
-    if ntpath.basename(candidate) != ntpath.basename(configured):
-        return False
-    parent = ntpath.dirname(configured).rstrip("\\")
-    if candidate != configured and not candidate.startswith(parent + "\\"):
-        return False
-    return _program_args_match(expected_args, command_line)
-
-
-def _restricted_program_process_matches(executable, expected_args, info):
-    if info.get("restricted") is not True or not isinstance(
-            info.get("comm"), str):
-        return False
-    candidate = info["comm"]
-    if ntpath.isabs(candidate):
-        return _program_executable_matches(
-            executable, candidate, expected_args, info.get("args")
-        )
-    return bool(
-        ntpath.basename(candidate).casefold()
-        == ntpath.basename(executable).casefold()
-        and _program_args_match(expected_args, info.get("args"))
-    )
-
-
-def build_program_process_snapshot(cfg, broker_status=None):
+def build_program_process_snapshot(cfg, broker_status=None, *, group_query=None):
     executables = []
     for app in cfg.get("apps") or []:
         if not elevated_favorite(app):
             continue
-        try:
-            spec = normalize_command_spec(app.get("commandSpec"))
-        except CommandSpecError:
-            continue
-        executable = spec.get("executable")
-        if (spec.get("mode") == "direct" and isinstance(executable, str)
-                and ntpath.isabs(executable)
-                and executable.casefold().endswith(".exe")):
-            executables.append(ntpath.basename(executable))
+        spec = _program_spec(app)
+        if spec is not None:
+            executables.append(ntpath.basename(spec["executable"]))
     names = sorted(set(executables), key=str.casefold)
     if PLATFORM.name != "windows" or not names:
-        return {}
-    return _cached_program_process_snapshot(cfg, names, broker_status)
+        return ProgramObservations(ScanStatus.OK)
+    return _cached_program_process_snapshot(cfg, names, broker_status, group_query)
 
 
 _PLATFORM_SNAPSHOT_CACHE_TTL = 15.0
-_platform_snapshot_cache_lock = threading.Lock()
-_platform_snapshot_cache_generation = 0
-_scheduled_task_snapshot_cache = {}
-_origin_process_snapshot_cache = {}
-_program_process_snapshot_cache = {}
-_docker_snapshot_cache = {
-    "owner": None,
-    "token": None,
-    "mono": 0.0,
-    "snapshot": None,
-}
-
-
-def _snapshot_method_token(owner, name):
-    """Return a stable identity for a platform method without calling it."""
-    method = getattr(owner, name)
-    return getattr(method, "__func__", method)
+_scheduled_task_snapshot_cache = ObservationCache(_PLATFORM_SNAPSHOT_CACHE_TTL)
+_docker_snapshot_cache = ObservationCache(_PLATFORM_SNAPSHOT_CACHE_TTL)
+# A visible subscription samples six times in 15 seconds. Allow brief PID churn
+# without retaining every parent table seen over the life of the controller.
+_origin_process_snapshot_cache = ObservationCache(
+    _PLATFORM_SNAPSHOT_CACHE_TTL, capacity=8,
+    cache_if=lambda snapshot: snapshot.status is not ScanStatus.FAILED)
+_program_process_snapshot_cache = ObservationCache(
+    _PLATFORM_SNAPSHOT_CACHE_TTL,
+    cache_if=lambda snapshot: snapshot.status is not ScanStatus.FAILED and not snapshot.unavailable)
 
 
 def clear_platform_snapshot_cache(component):
     """Drop slow platform-derived caches after an exact external mutation."""
-    global _platform_snapshot_cache_generation
-    with _platform_snapshot_cache_lock:
-        _platform_snapshot_cache_generation += 1
-        if component in ("all", "scheduled"):
-            _scheduled_task_snapshot_cache.clear()
-        if component in ("all", "programs"):
-            _origin_process_snapshot_cache.clear()
-            _program_process_snapshot_cache.clear()
-        if component in ("all", "docker"):
-            _docker_snapshot_cache.update({
-                "owner": None,
-                "token": None,
-                "mono": 0.0,
-                "snapshot": None,
-            })
+    if component in ("all", "scheduled"):
+        _scheduled_task_snapshot_cache.clear()
+    if component in ("all", "programs"):
+        _origin_process_snapshot_cache.clear()
+        _program_process_snapshot_cache.clear()
+    if component in ("all", "docker"):
+        _docker_snapshot_cache.clear()
 
 
 def clear_platform_snapshot_caches():
@@ -2237,70 +2243,26 @@ def clear_platform_snapshot_caches():
 
 def _cached_scheduled_task_snapshot(paths):
     owner = PLATFORM
-    token = _snapshot_method_token(owner, "scheduled_tasks")
     key = tuple(sorted(path.casefold() for path in paths))
-    now = time.monotonic()
-    with _platform_snapshot_cache_lock:
-        entry = _scheduled_task_snapshot_cache.get(key)
-        if (entry is not None and entry[0] is owner and entry[1] is token
-                and now - entry[2] < _PLATFORM_SNAPSHOT_CACHE_TTL):
-            return entry[3]
-        generation = _platform_snapshot_cache_generation
-    snapshot = owner.scheduled_tasks(paths)
-    with _platform_snapshot_cache_lock:
-        if generation == _platform_snapshot_cache_generation:
-            _scheduled_task_snapshot_cache[key] = (
-                owner, token, time.monotonic(), snapshot,
-            )
-    return snapshot
+    return _scheduled_task_snapshot_cache.read(
+        owner, owner.scheduled_tasks, key, lambda _: owner.scheduled_tasks(paths))
 
 
 def _cached_docker_snapshot():
     owner = DOCKER
-    token = _snapshot_method_token(owner, "discover")
-    now = time.monotonic()
-    with _platform_snapshot_cache_lock:
-        entry = _docker_snapshot_cache
-        if (entry["owner"] is owner and entry["token"] is token
-                and now - entry["mono"] < _PLATFORM_SNAPSHOT_CACHE_TTL):
-            return entry["snapshot"]
-        generation = _platform_snapshot_cache_generation
-    snapshot = owner.discover()
-    with _platform_snapshot_cache_lock:
-        if generation == _platform_snapshot_cache_generation:
-            _docker_snapshot_cache.update({
-                "owner": owner,
-                "token": token,
-                "mono": time.monotonic(),
-                "snapshot": snapshot,
-            })
-    return snapshot
+    return _docker_snapshot_cache.read(
+        owner, owner.discover, None, lambda _: owner.discover())
 
 
 def _cached_origin_process_snapshot(pids):
     owner = PLATFORM
-    token = _snapshot_method_token(owner, "process_parents")
-    key = tuple(sorted(set(pids)))
-    now = time.monotonic()
-    with _platform_snapshot_cache_lock:
-        entry = _origin_process_snapshot_cache.get(key)
-        if (entry is not None and entry[0] is owner and entry[1] is token
-                and now - entry[2] < _PLATFORM_SNAPSHOT_CACHE_TTL):
-            return entry[3]
-        generation = _platform_snapshot_cache_generation
-    snapshot = owner.process_parents(set(key))
-    if snapshot.status is not ScanStatus.FAILED:
-        with _platform_snapshot_cache_lock:
-            if generation == _platform_snapshot_cache_generation:
-                _origin_process_snapshot_cache[key] = (
-                    owner, token, time.monotonic(), snapshot,
-                )
-    return snapshot
+    key = frozenset(pids)
+    return _origin_process_snapshot_cache.read(
+        owner, owner.process_parents, key, lambda _: owner.process_parents(set(key)))
 
 
-def _cached_program_process_snapshot(cfg, names, broker_status):
+def _cached_program_process_snapshot(cfg, names, broker_status, group_query=None):
     owner = PLATFORM
-    token = _snapshot_method_token(owner, "processes_matching_keywords")
     elevated_apps = [
         app for app in (cfg.get("apps") or [])
         if elevated_favorite(app)
@@ -2321,41 +2283,93 @@ def _cached_program_process_snapshot(cfg, names, broker_status):
         bool(getattr(broker_status, "unlocked", False)),
         bool(getattr(broker_status, "stop_supported", False)),
     )
-    now = time.monotonic()
-    with _platform_snapshot_cache_lock:
-        entry = _program_process_snapshot_cache.get(key)
-        if (entry is not None and entry[0] is owner and entry[1] is token
-                and now - entry[2] < _PLATFORM_SNAPSHOT_CACHE_TTL):
-            _record_platform_issues(
-                ScanStatus.PARTIAL if entry[4] else ScanStatus.OK, entry[4],
-            )
-            return dict(entry[3])
-        generation = _platform_snapshot_cache_generation
 
-    snapshot = owner.processes_matching_keywords(names)
+    def load(previous):
+        query = group_query or owner.processes_matching_keywords
+        # Missing or argument-sensitive favorites require the full command-line
+        # query. The last sample is only a cost hint, never current evidence.
+        fast = getattr(owner, "processes_matching_executables", None)
+        if (group_query is None and callable(fast) and previous is not None
+                and previous.status is ScanStatus.OK and elevated_apps
+                and all(isinstance(app.get("commandSpec"), dict)
+                        and app["commandSpec"].get("args") == []
+                        for app in elevated_apps)):
+            seen = {ntpath.basename(info["comm"]).casefold()
+                    for info in previous.processes.values()
+                    if isinstance(info.get("comm"), str)}
+            if all(name.casefold() in seen for name in names):
+                query = fast
+        return _observe_program_processes(
+            owner, query, elevated_apps, names, broker_status)
+
+    snapshot = _program_process_snapshot_cache.read(
+        owner, owner.processes_matching_keywords, key, load)
     _record_platform_issues(snapshot.status, snapshot.issues)
+    return snapshot
+
+
+def _observe_program_processes(owner, query, elevated_apps, names, broker_status):
+    snapshot = query(names)
+    if snapshot.status is ScanStatus.FAILED:
+        return ProgramObservations(ScanStatus.FAILED, issues=snapshot.issues)
     processes = dict(snapshot.processes)
     issues = list(snapshot.issues)
+    unavailable = set()
     if (bool(getattr(broker_status, "unlocked", False))
             and bool(getattr(broker_status, "stop_supported", False))):
         for app in elevated_apps:
-            try:
-                spec = normalize_command_spec(app.get("commandSpec"))
-            except CommandSpecError:
+            spec = _program_spec(app)
+            if spec is None:
                 continue
-            observed = owner.observe_elevated(spec, app.get("cwd"))
-            _record_platform_issues(observed.status, observed.issues)
-            issues.extend(observed.issues)
-            if observed.status is not ScanStatus.FAILED:
-                processes.update(observed.processes)
-    if snapshot.status is not ScanStatus.FAILED:
-        with _platform_snapshot_cache_lock:
-            if generation == _platform_snapshot_cache_generation:
-                _program_process_snapshot_cache[key] = (
-                    owner, token, time.monotonic(), dict(processes),
-                    tuple(issues),
-                )
-    return processes
+            try:
+                observed = owner.observe_elevated(spec, app.get("cwd"))
+            except (OSError, PlatformScanError):
+                observed = None
+            if observed is not None:
+                issues.extend(observed.issues)
+                if observed.status is not ScanStatus.FAILED:
+                    processes.update(observed.processes)
+                    continue
+            unavailable.add(app["id"])
+            if observed is None or not observed.issues:
+                issues.append(PlatformIssue(
+                    "program_processes", "PROGRAM_OBSERVATION_FAILED",
+                    "无法确认管理员程序的进程身份"))
+    return ProgramObservations(
+        ScanStatus.PARTIAL if issues else snapshot.status,
+        processes, tuple(issues), frozenset(unavailable))
+
+
+def _build_keyword_views(cfg, broker_status, degraded_reasons):
+    """Share native discovery on a cold frame, never cache watch or broker rows together."""
+    keywords = cfg.get("watchedKeywords")
+    grouped = getattr(PLATFORM, "processes_matching_groups", None)
+    watched_snapshot = None
+    query = None
+    if (PLATFORM.name == "windows" and callable(grouped)
+            and isinstance(keywords, (list, tuple)) and keywords):
+        terms = [keyword for keyword, _ in _watch_terms(keywords)]
+        if terms:
+            def query(names):
+                nonlocal watched_snapshot
+                watched_snapshot, candidates = grouped(terms, names)
+                return candidates
+
+    try:
+        programs = build_program_process_snapshot(cfg, broker_status, group_query=query)
+    except Exception as exc:
+        LOG.exception("构建程序运行观察状态失败")
+        programs = ProgramObservations(ScanStatus.FAILED)
+        if any(elevated_favorite(app) for app in (cfg.get("apps") or [])):
+            degraded_reasons.append({"component": "program_processes", "error": str(exc)})
+    try:
+        # The query above only ran on a program cache miss. A watch is always fresh.
+        watched = build_watched(keywords, snapshot=watched_snapshot)
+    except Exception:
+        LOG.exception("构建关注进程状态失败")
+        watched = []
+        degraded_reasons.append({"component": "watched"})
+    return programs, watched
 
 
 def build_scheduled_task_index(cfg):
@@ -2634,54 +2648,24 @@ def elevated_task_app_row(app, broker_status, result=None):
     }
 
 
-def elevated_program_app_row(app, broker_status, program_processes=None):
+def elevated_program_app_row(
+        app, broker_status, program_processes=None, *, observation_failed=False):
     broker = elevation_broker_public(broker_status)
-    executable = None
-    try:
-        command_spec = normalize_command_spec(app.get("commandSpec"))
-        executable = command_spec.get("executable")
-        spec_valid = (
-            command_spec.get("mode") == "direct"
-            and isinstance(executable, str)
-            and ntpath.isabs(executable)
-            and executable.casefold().endswith(".exe")
-        )
-    except CommandSpecError:
-        spec_valid = False
-    observed = []
-    restricted = []
-    if spec_valid:
-        for pid, info in (program_processes or {}).items():
-            if (process_owned_by_current(info)
-                    and _program_executable_matches(
-                        executable, info.get("comm"), command_spec.get("args"),
-                        info.get("args"),
-                    )):
-                observed.append((int(pid), info))
-            elif _restricted_program_process_matches(
-                    executable, command_spec.get("args"), info):
-                restricted.append((int(pid), info))
-    if not observed and len(restricted) == 1:
-        observed = restricted
-    observed.sort(key=lambda item: item[0])
+    command_spec = _program_spec(app)
+    spec_valid = command_spec is not None
+    matches = (
+        match_program(command_spec, program_processes or {}, process_owned_by_current)
+        if spec_valid and not observation_failed else ProgramMatches([], [], False)
+    )
+    observed = matches.observed
     representative = max(
         observed,
         key=lambda item: (int(item[1].get("etime") or 0), -item[0]),
         default=None,
     )
     running = bool(observed)
-    observed_processes = [
-        {"pid": pid, "createTime": float(info["createTime"])}
-        for pid, info in observed
-        if (info.get("restricted") is not True
-            and process_owned_by_current(info)
-            and isinstance(info.get("createTime"), (int, float))
-            and not isinstance(info.get("createTime"), bool)
-            and float(info["createTime"]) > 0)
-    ]
-    program_identity_verified = (
-        running and len(observed_processes) == len(observed)
-    )
+    observed_processes = matches.identities
+    program_identity_verified = matches.verified
     program_stop_available = (
         program_identity_verified and broker["stopSupported"]
     )
@@ -2709,7 +2693,7 @@ def elevated_program_app_row(app, broker_status, program_processes=None):
         "fix": "请完成代理安装或输入本次会话的解锁密码。",
         "action": action,
     }]
-    return {
+    row = {
         **keep_alive_row_fields(app),
         "id": app["id"], "name": app["name"], "command": app["command"],
         "commandSpec": app.get("commandSpec"),
@@ -2767,6 +2751,15 @@ def elevated_program_app_row(app, broker_status, program_processes=None):
         "portOccupied": False, "portOccupiedPid": None, "portOwner": None,
         "portConflict": False, "portConflictApps": [], "legacyManaged": False,
     }
+    if observation_failed and spec_valid:
+        row.update(
+            lifecycleStatus="unknown", controlAvailable=False,
+            runtimeIssue={
+                "code": "PROGRAM_STOP_UNVERIFIED",
+                "message": "无法确认程序运行状态，请刷新后重试。",
+            },
+        )
+    return row
 
 
 def normalize_expected_processes(value):
@@ -2779,8 +2772,7 @@ def normalize_expected_processes(value):
         pid = item.get("pid")
         created = item.get("createTime")
         if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
-                or not isinstance(created, (int, float))
-                or isinstance(created, bool) or float(created) <= 0):
+                or not valid_creation_time(created)):
             return None
         normalized.append({"pid": pid, "createTime": float(created)})
     normalized.sort(key=lambda item: item["pid"])
@@ -2794,34 +2786,35 @@ def stop_elevated_program_app(platform, app, expected_processes, *, force=False)
             "error": "管理员程序停止不支持强制模式",
             "code": "PROGRAM_FORCE_UNSUPPORTED",
         }
-    broker_status = platform.elevation_broker_status()
-    process_snapshot = build_program_process_snapshot(
-        {"apps": [app]}, broker_status
-    )
-    current = elevated_program_app_row(
-        app,
-        None,
-        process_snapshot,
-    )
-    observed = current.get("observedProcesses") or []
+    # Control never consumes the display cache or its executable-name shortcut.
+    try:
+        command_spec = _program_spec(app)
+        if command_spec is None:
+            raise CommandSpecError("invalid executable")
+        executable = command_spec["executable"]
+        observation = _observe_program_processes(
+            platform, platform.processes_matching_keywords, [app],
+            [ntpath.basename(executable)], platform.elevation_broker_status())
+    except (CommandSpecError, OSError, PlatformScanError):
+        observation = None
+    if observation is None or observation.failed_for(app["id"]):
+        return {
+            "ok": False, "error": "程序进程身份无法验证，不能安全停止",
+            "code": "PROGRAM_STOP_UNVERIFIED",
+        }
+    process_snapshot = observation.processes
+    matches = match_program(command_spec, process_snapshot, process_owned_by_current)
+    observed = matches.identities
     if observed != expected_processes:
         return {
             "ok": False,
             "error": "程序进程已变化，请刷新状态后重试",
             "code": "PROGRAM_OBSERVATION_MISMATCH",
         }
-    if not current.get("programIdentityVerified"):
+    if not matches.verified:
         return {
             "ok": False,
             "error": "程序进程身份无法验证，不能安全停止",
-            "code": "PROGRAM_STOP_UNVERIFIED",
-        }
-    try:
-        executable = normalize_command_spec(app.get("commandSpec"))["executable"]
-    except (CommandSpecError, KeyError, TypeError):
-        return {
-            "ok": False,
-            "error": "收藏的程序不是有效的 absolute EXE",
             "code": "PROGRAM_STOP_UNVERIFIED",
         }
     identities = []
@@ -2863,19 +2856,8 @@ def build_docker_snapshot(cfg):
 
 def docker_app_row(app, snapshot):
     resource = docker_resource(app)
-    containers = {
-        row.get("id"): row for row in (snapshot.containers if snapshot else ())
-        if isinstance(row, dict) and row.get("id")
-    }
-    projects = {
-        row.get("projectName"): row for row in (snapshot.projects if snapshot else ())
-        if isinstance(row, dict) and row.get("projectName")
-    }
     kind = resource.get("kind") if resource else None
-    observed = (
-        containers.get(resource.get("containerId"))
-        if kind == "container" else projects.get(resource.get("projectName"))
-    ) if resource else None
+    observed = snapshot.display_row(resource) if snapshot and resource else None
     snapshot_ok = snapshot is not None and snapshot.status is not ScanStatus.FAILED
     issues = []
     if not snapshot_ok:
@@ -2958,60 +2940,29 @@ def docker_app_row(app, snapshot):
 def build_apps(
         cfg, listeners, groups=None, scheduled_tasks=None, docker_snapshot=None,
         broker_status=None, program_processes=None,
-        elevated_task_statuses=None):
+        elevated_task_statuses=None, *, observations=None):
     """token 校验通过或严格命中旧版身份的进程才算 running。
 
     多张卡片可共享配置端口；只有当前真实监听者不属于本卡片时才返回
     “端口被其他进程占用”，不再把任意监听者误当成应用本身。
     """
-    port_map = {}
-    for pid, port in listeners:
-        port_map.setdefault(port, []).append(pid)
     apps_cfg = cfg.get("apps") or []
     scheduled_tasks = scheduled_tasks or {}
     elevated_task_statuses = elevated_task_statuses or {}
-    runtime_states = (
-        {app["id"]: inspect_windows_runtime(app) for app in apps_cfg
-         if not scheduled_task_path(app)
-         and not docker_resource(app)
-         and not elevated_favorite(app)
-         and not elevated_task(app)}
-        if PLATFORM.name == "windows" else {}
-    )
-    if PLATFORM.name == "windows":
-        managed = {
-            app_id: list(state["members"])
-            for app_id, state in runtime_states.items()
-            if state["verified"] and state["status"] in ("running", "stopping")
-        }
-        snap = {}
-    else:
-        managed, snap, _ = managed_process_index(apps_cfg, groups)
-    listen_by_pid = {}
-    for pid, port in listeners:
-        listen_by_pid.setdefault(pid, []).append(port)
-    configured_ports = {
-        app["port"] for app in apps_cfg if app.get("port")}
-
-    # 端口诊断需要展示占用者的真实身份，一次批量取详情，避免逐卡 ps。
-    configured_listener_pids = {
-        pid for port in configured_ports for pid in port_map.get(port, [])}
-    listener_snap = (ps_snapshot(configured_listener_pids, with_uid=True)
-                     if configured_listener_pids else {})
-    listener_cwds = lsof_cwds(configured_listener_pids)
-    verified_owner = listener_app_owners(
-        apps_cfg,
-        listeners,
-        listener_snap,
-        listener_cwds,
-        managed_override=managed if PLATFORM.name == "windows" else None,
-    )
+    if observations is None:
+        observations = _observe_processes(apps_cfg, listeners, groups, monitor=False)
+    index = observations.index
+    verified_owner = observations.owners
+    programs = (program_processes if isinstance(program_processes, ProgramObservations)
+                else ProgramObservations(ScanStatus.OK, program_processes or {}))
 
     apps = []
+    probes = None
     for app in apps_cfg:
         if elevated_favorite(app):
             apps.append(elevated_program_app_row(
-                app, broker_status, program_processes
+                app, broker_status, programs.candidates,
+                observation_failed=programs.failed_for(app["id"]),
             ))
             continue
         if elevated_task(app):
@@ -3028,13 +2979,9 @@ def build_apps(
                 app, scheduled_tasks.get(task_path.casefold())
             ))
             continue
-        runtime_state = runtime_states.get(app["id"])
-        managed_live = managed.get(app["id"], [])
-        legacy_pid = (
-            None
-            if PLATFORM.name == "windows" or managed_live
-            else legacy_managed_pid(app, listeners, listener_snap, listener_cwds)
-        )
+        runtime_state = observations.runtime_states.get(app["id"])
+        managed_live = observations.managed.get(app["id"], [])
+        legacy_pid = observations.legacy.get(app["id"])
         if (legacy_pid and
                 (verified_owner.get(legacy_pid) or {}).get("id") != app.get("id")):
             legacy_pid = None
@@ -3045,51 +2992,76 @@ def build_apps(
         )
         pid = lp if lp in live else (live[0] if live else None)
         port = app.get("port")
-        configured_listeners = port_map.get(port, []) if port else []
+        configured_listeners = index.pids_for(port)
         listening = bool(port and any(p in live for p in configured_listeners))
-        conflicts = (port_conflict_pids(listeners, port, app, exclude_pids=live)
+        conflicts = (port_conflict_pids(index, port, app, exclude_pids=live)
                      if configured_listeners and not listening else [])
         occupied = bool(conflicts)
         owner_pid = conflicts[0] if occupied else None
-        owner_info = listener_snap.get(owner_pid, {}) if owner_pid else {}
-        owner_app = verified_owner.get(owner_pid)
-        owner_cwd = listener_cwds.get(owner_pid) if owner_pid else None
         port_owner = None
         if owner_pid:
+            owner_info = observations.processes.get(owner_pid)
+            mine = owner_pid != SELF_PID and process_owned_by_current(owner_info)
+            if not mine:
+                owner_info = {}
+            owner_app = verified_owner.get(owner_pid) if mine else None
+            owner_cwd = observations.cwds.get(owner_pid) if mine else None
             comm = owner_info.get("comm") or ""
             port_owner = {
                 "pid": owner_pid,
                 "openHost": listener_open_host(
-                    listeners, port, {owner_pid}),
+                    index.listeners, port, {owner_pid}),
                 "name": os.path.basename(comm) or "?",
                 "cmd": owner_info.get("args") or comm,
                 "cwd": owner_cwd,
                 "project": project_name(owner_cwd),
                 "uid": owner_info.get("uid"),
-                "currentUser": process_owned_by_current(owner_info),
+                "currentUser": mine,
                 "uptimeSec": owner_info.get("etime"),
                 "appId": owner_app.get("id") if owner_app else None,
                 "appName": owner_app.get("name") if owner_app else None,
             }
-        actual_ports = sorted({p for member in live
-                               for p in listen_by_pid.get(member, [])})
+        actual_ports = index.ports_for(live)
         open_hosts = {
             str(actual_port): listener_open_host(
-                listeners, actual_port, set(live))
+                index.listeners, actual_port, live)
             for actual_port in actual_ports
         }
-        try:
-            health = inspect_app_health(app)
-        except Exception as exc:
-            LOG.warning("检查应用配置失败（%s）：%s", app.get("id"), exc)
-            health = {"status": "unknown", "blocking": False, "issues": []}
+        if probes is None:
+            # 只在这一帧内复用只读文件探测；启动、诊断和下帧都会重新检查。
+            probes = PreflightProbes(
+                snapshot=True,
+                launch_path=lambda: build_launch_env("health-check").get("PATH"),
+            )
         command_spec = app.get("commandSpec")
         if command_spec is None:
             command_spec = legacy_command_spec(app.get("command") or "")
         try:
-            command_spec = normalize_command_spec(command_spec)
-            compatibility = platform_compatibility(
-                command_spec, app.get("cwd"), PLATFORM.name)
+            inspection = CommandInspection(
+                command_spec, app.get("cwd"), PLATFORM.name, probes=probes,
+            )
+        except CommandSpecError as exc:
+            inspection = None
+            command_spec = legacy_command_spec(app.get("command") or "")
+            compatibility = {
+                "status": "blocked",
+                "reasons": [{
+                    "code": "COMMAND_SPEC_INVALID",
+                    "message": str(exc),
+                }],
+            }
+        try:
+            # macOS 健康检查使用原始命令和实际启动 PATH，不能用兼容性判定代替。
+            health = (
+                inspection.health if inspection is not None and PLATFORM.name == "windows"
+                else inspect_app_health(app, probes=probes)
+            )
+        except Exception as exc:
+            LOG.warning("检查应用配置失败（%s）：%s", app.get("id"), exc)
+            health = {"status": "unknown", "blocking": False, "issues": []}
+        if inspection is not None:
+            command_spec = inspection.spec
+            compatibility = inspection.compatibility()
             if (app.get("importStatus") == "blocked"
                     and compatibility.get("status") != "blocked"):
                 compatibility = {
@@ -3099,15 +3071,6 @@ def build_apps(
                         "message": "The stored command requires correction.",
                     }],
                 }
-        except CommandSpecError as exc:
-            command_spec = legacy_command_spec(app.get("command") or "")
-            compatibility = {
-                "status": "blocked",
-                "reasons": [{
-                    "code": "COMMAND_SPEC_INVALID",
-                    "message": str(exc),
-                }],
-            }
         apps.append({
             **keep_alive_row_fields(app),
             "id": app["id"], "name": app["name"], "command": app["command"],
@@ -3144,8 +3107,7 @@ def build_apps(
                 runtime_state["running"]
                 if runtime_state is not None else bool(live)
             ), "pid": pid,
-            "uptimeSec": ((snap.get(pid) or listener_snap.get(pid) or {}).get("etime")
-                          if pid else None),
+            "uptimeSec": observations.processes.get(pid, {}).get("etime") if pid else None,
             "kind": app.get("kind") or "service",
             "attached": bool(app.get("attached")),
             "lastExit": public_last_exit(app),
@@ -3169,29 +3131,27 @@ def build_state(cfg, console_port, config_health=None):
     _begin_platform_scan_cycle()
     degraded_reasons = []
     visibility_notices = []
-    # 一次 pgid 快照供 build_services / build_apps 共享，避免每轮两次全量 ps。
-    needs_groups = any(
+    apps_cfg = cfg.get("apps") or []
+    needs_groups = PLATFORM.name != "windows" and any(
         app.get("runToken")
         and isinstance(app.get("lastPgid") or app.get("lastPid"), int)
-        for app in cfg.get("apps") or [])
+        for app in apps_cfg)
     try:
-        groups = pgid_members_map() if needs_groups else None
+        groups = pgid_members_map() if needs_groups else {}
     except Exception:
         LOG.exception("构建受控进程组状态失败")
         groups = {}
         degraded_reasons.append({"component": "process_groups"})
+    observations = None
     try:
-        services, listeners = build_services(cfg, groups)
+        observations = _observe_processes(
+            apps_cfg, scan_listeners(), groups, monitor=True)
+        services, listeners = build_services(cfg, groups, observations)
     except Exception:
         LOG.exception("构建服务监控状态失败")
-        services, listeners = [], set()
+        services = []
+        listeners = observations.index.listeners if observations else set()
         degraded_reasons.append({"component": "services"})
-    try:
-        watched = build_watched(cfg.get("watchedKeywords"))
-    except Exception:
-        LOG.exception("构建关注进程状态失败")
-        watched = []
-        degraded_reasons.append({"component": "watched"})
     try:
         scheduled_tasks = build_scheduled_task_index(cfg)
     except Exception:
@@ -3248,19 +3208,12 @@ def build_state(cfg, console_port, config_health=None):
                     "component": "elevated_tasks",
                     "error": result.error or result.code,
                 })
-    try:
-        program_processes = build_program_process_snapshot(cfg, broker_status)
-    except Exception as exc:
-        LOG.exception("构建程序运行观察状态失败")
-        program_processes = {}
-        if any(elevated_favorite(app) for app in (cfg.get("apps") or [])):
-            degraded_reasons.append({
-                "component": "program_processes", "error": str(exc),
-            })
+    program_processes, watched = _build_keyword_views(cfg, broker_status, degraded_reasons)
     try:
         apps = build_apps(
             cfg, listeners, groups, scheduled_tasks, docker_snapshot,
             broker_status, program_processes, elevated_task_statuses,
+            observations=observations,
         )
     except Exception:
         LOG.exception("构建启动台状态失败")
@@ -3355,22 +3308,29 @@ STATE_BROADCASTER = StateBroadcaster(logger=LOG)
 def invalidate_state_cache():
     with _state_cache_lock:
         _state_cache["state"] = None
+        _state_cache["config"] = None
         _state_cache["epoch"] = int(_state_cache.get("epoch", 0)) + 1
     STATE_BROADCASTER.notify()
 
 
-def get_state_snapshot(cfg, console_port):
-    now = time.monotonic()
+def _cached_state(cfg, console_port):
+    """A newly bound console must never inherit another instance's state."""
     with _state_cache_lock:
-        cached = _state_cache["state"]
-        if cached is not None and now - _state_cache["mono"] < STATE_CACHE_TTL:
-            return cached
+        if (_state_cache.get("config") is cfg
+                and _state_cache.get("port") == console_port
+                and time.monotonic() - _state_cache["mono"] < STATE_CACHE_TTL):
+            return _state_cache["state"]
+    return None
+
+
+def get_state_snapshot(cfg, console_port):
+    cached = _cached_state(cfg, console_port)
+    if cached is not None:
+        return cached
     with _state_build_lock:
-        now = time.monotonic()
-        with _state_cache_lock:
-            cached = _state_cache["state"]
-            if cached is not None and now - _state_cache["mono"] < STATE_CACHE_TTL:
-                return cached
+        cached = _cached_state(cfg, console_port)
+        if cached is not None:
+            return cached
 
         while True:
             with _state_cache_lock:
@@ -3381,6 +3341,8 @@ def get_state_snapshot(cfg, console_port):
             with _state_cache_lock:
                 if epoch != int(_state_cache.get("epoch", 0)):
                     continue
+                _state_cache["config"] = cfg
+                _state_cache["port"] = console_port
                 _state_cache["mono"] = time.monotonic()
                 _state_cache["state"] = state
                 return state
@@ -3429,13 +3391,11 @@ def build_health(cfg):
         elif not stat.S_ISREG(mode) or mode & 0o077:
             issues.append("%s 文件权限不是 0600" % label)
     degraded = bool(issues)
-    snapshot = cfg.snapshot()
     return {
         "ok": not degraded,
         "status": "degraded" if degraded else "ok",
         "version": APP_VERSION,
-        "schemaVersion": snapshot.get(
-            "schemaVersion", CURRENT_SCHEMA_VERSION),
+        "schemaVersion": cfg.schema_version,
         "degraded": degraded,
         "issues": issues,
         "config": health,
@@ -3747,17 +3707,18 @@ def _retry_windows_pending_releases(cfg):
     if PLATFORM.name != "windows":
         return
     with _WINDOWS_RELEASE_LOCK:
-        persisted = {
-            (str(app.get("id")), str(runtime_generation(app)))
-            for app in cfg.snapshot().get("apps", [])
-            if runtime_generation(app) is not None
-        }
         try:
             recover = getattr(PLATFORM, "recover_managed_cleanups", None)
             recovered = recover() if recover is not None else ()
         except Exception:
             LOG.exception("Windows terminal cleanup recovery failed")
             recovered = ()
+        if not recovered and not _WINDOWS_PENDING_RELEASES:
+            return
+        persisted = {
+            (str(app.get("id")), str(runtime_generation(app)))
+            for app in cfg.app_snapshots(lambda app: runtime_generation(app) is not None)
+        }
         for identity in recovered:
             key = (str(identity.app_id), str(identity.generation_id))
             if key in persisted:
@@ -3777,7 +3738,7 @@ def _retry_windows_pending_releases(cfg):
             current = _WINDOWS_PENDING_RELEASES.get(key)
             if current is None:
                 continue
-            current_app = find_app(cfg.snapshot(), key[0])
+            current_app = cfg.app_snapshot(key[0])
             if current_app is not None and runtime_generation(current_app) == key[1]:
                 # The identity was restored after an earlier release failure.
                 # Its authenticated terminal reconciliation owns the next CAS.
@@ -3792,12 +3753,15 @@ def _inspect_windows_terminal(identity):
     except Exception:
         LOG.exception("Windows runtime reconciliation failed: %s", identity.app_id)
         return None
-    if not _windows_inspection_matches(identity, inspection):
-        return None
+    return _verified_windows_terminal(identity, inspection)
+
+
+def _verified_windows_terminal(identity, inspection):
     members = tuple(getattr(inspection, "members", ()) or ())
     status = getattr(inspection, "status", None)
     if (not bool(getattr(inspection, "running", False))
-            and not members and status in ("exited", "failed")):
+            and not members and status in ("exited", "failed")
+            and _windows_inspection_matches(identity, inspection)):
         return inspection
     return None
 
@@ -3869,7 +3833,7 @@ def start_windows_app(cfg, app):
         commit_status, saved = "failed", False
     config_writable = bool(cfg.health_info().get("writable"))
     if commit_status != "applied" or not saved or not config_writable:
-        current = find_app(cfg.snapshot(), app["id"])
+        current = cfg.app_snapshot(app["id"])
         identity_was_persisted = (
             current is not None
             and runtime_generation(current) == generation_id
@@ -3906,7 +3870,7 @@ def start_windows_app(cfg, app):
             )
         if (not bool(getattr(inspection, "running", False))
                 and not members and inspection_status in ("exited", "failed")):
-            current = find_app(cfg.snapshot(), app["id"])
+            current = cfg.app_snapshot(app["id"])
             cleared = False
             clear_status = "not_found"
             if current is not None:
@@ -4191,9 +4155,7 @@ def reconcile_windows_terminal_runtimes(cfg):
     if PLATFORM.name != "windows":
         return
     _retry_windows_pending_releases(cfg)
-    for app in cfg.snapshot().get("apps", []):
-        if app.get("runtimeIdentity") is None:
-            continue
+    for app in cfg.app_snapshots(lambda row: row.get("runtimeIdentity") is not None):
         try:
             identity = native_runtime_identity(app)
         except (ConfigSchemaError, TypeError, ValueError):
@@ -4228,9 +4190,7 @@ def start_windows_runtime_reconciler(cfg, interval=30.0):
 def reconcile_elevated_task_results(cfg):
     if PLATFORM.name != "windows":
         return
-    for app in cfg.snapshot().get("apps", []):
-        if not elevated_task(app):
-            continue
+    for app in cfg.app_snapshots(elevated_task):
         result = PLATFORM.query_elevated_task(app["id"])
         last_exit = elevated_task_last_exit(app, result)
         if (not isinstance(last_exit, dict)
@@ -4374,9 +4334,16 @@ class KeepAliveSupervisor:
         self.jitter = jitter or (lambda delay: random.uniform(0.0, delay * 0.1))
         self._guard = threading.RLock()
         self._entries = {}
+        self._attached_miss_identity = {}
+        # 修订标记只比较身份，不在新旧 supervisor 间复用，也不保留旧实例。
+        self._status_revision = object()
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread = None
+
+    def status_revision(self):
+        with self._guard:
+            return self._status_revision
 
     def status(self, app_id):
         with self._guard:
@@ -4423,26 +4390,58 @@ class KeepAliveSupervisor:
             current.setdefault("nextRetryAt", None)
             current.setdefault("nextObserveAt", None)
             current.setdefault("error", None)
-            self._entries[app_id] = current
+            if self._entries.get(app_id) != current:
+                self._entries[app_id] = current
+                self._status_revision = object()
             return current
 
-    def _observe(self, app):
+    @staticmethod
+    def _observe_granted(app):
+        """Keep the broker's one-use lease local to this recovery attempt."""
         grant = app.get("keepAliveGrant")
-        if keep_alive_grant_required(app) and not keep_alive_grant_matches_app(app):
-            return "unknown", "特权保活尚未取得持久精确授权"
-        if elevated_favorite(app):
-            response = PLATFORM.keep_alive_grant_use(
-                grant["grantId"], app["id"], grant["bindingDigest"],
-                "observe"
-            )
-            if not response.get("ok"):
-                return "unknown", response.get("error") or response.get("code")
-            self._set_status(app["id"], leaseId=response.get("leaseId"))
-            if response.get("processes"):
-                return "running", None
-            if isinstance(response.get("leaseId"), str):
-                return "stopped", None
-            return "unknown", "管理员程序零实例观察未签发启动租约"
+        if not keep_alive_grant_required(app) or not keep_alive_grant_matches_app(app):
+            return "unknown", "特权保活尚未取得持久精确授权", None
+        program = elevated_favorite(app)
+        response = PLATFORM.keep_alive_grant_use(
+            grant["grantId"], app["id"], grant["bindingDigest"],
+            "observe" if program else "query",
+        )
+        if response.get("ok") is not True:
+            return "unknown", response.get("error") or response.get("code"), None
+        lease = response.get("leaseId")
+        if program:
+            if not isinstance(response.get("processes"), list):
+                return "unknown", "管理员程序观察未返回进程列表", None
+            if response["processes"]:
+                return "running", None, None
+            if isinstance(lease, str) and lease:
+                return "stopped", None, lease
+            return "unknown", "管理员程序零实例观察未签发启动租约", None
+        task = (response.get("tasks") or {}).get(scheduled_task_path(app).casefold())
+        if not isinstance(task, dict):
+            return "unknown", "无法确认计划任务状态", None
+        state = task.get("state") or "unknown"
+        if state in ("running", "queued"):
+            return "running", None, None
+        if (state == "ready" and task.get("enabled") is True
+                and isinstance(lease, str) and lease):
+            return "stopped", None, lease
+        return "unknown", "计划任务未处于可安全运行状态", None
+
+    def _attached_misses(self, app, *, missing):
+        """Two absent samples must refer to the same claimed listener."""
+        key = app["id"]
+        with self._guard:
+            previous = self._attached_miss_identity.pop(key, None)
+            misses = 0
+            if missing:
+                identity = (app.get("port"), app.get("cwd"), app.get("lastPid"))
+                self._attached_miss_identity[key] = identity
+                misses = 1 + int(previous == identity)
+            self._set_status(key, attachedMisses=misses)
+            return misses
+
+    def _observe(self, app):
         if docker_resource(app):
             inspect_resource = getattr(DOCKER, "inspect", None)
             snapshot = (
@@ -4457,39 +4456,17 @@ class KeepAliveSupervisor:
                 return "stopped", None
             issue = row.get("runtimeIssue") or {}
             return "unknown", issue.get("message") or "无法确认 Docker 资源状态"
-        task_path = scheduled_task_path(app)
-        if task_path:
-            response = PLATFORM.keep_alive_grant_use(
-                grant["grantId"], app["id"], grant["bindingDigest"],
-                "query"
-            )
-            if not response.get("ok"):
-                return "unknown", response.get("error") or response.get("code")
-            task = (response.get("tasks") or {}).get(task_path.casefold())
-            if not isinstance(task, dict):
-                return "unknown", "无法确认计划任务状态"
-            state = task.get("state") or "unknown"
-            if state in ("running", "queued"):
-                return "running", None
-            if (state == "ready" and task.get("enabled") is True
-                    and isinstance(response.get("leaseId"), str)):
-                self._set_status(app["id"], leaseId=response.get("leaseId"))
-                return "stopped", None
-            return "unknown", "计划任务未处于可安全运行状态"
         if app.get("attached") is True:
-            listeners = scan_listeners()
-            pid = legacy_managed_pid(app, listeners=listeners)
+            listeners = scan_listeners(require_complete=True)
+            pid = legacy_managed_pid(app, listeners=listeners, require_complete=True)
             if pid:
-                self._set_status(app["id"], attachedMisses=0)
+                self._attached_misses(app, missing=False)
                 return "running", None
             port = app.get("port")
             if port and port_conflict_pids(listeners, port, app):
-                self._set_status(app["id"], attachedMisses=0)
+                self._attached_misses(app, missing=False)
                 return "unknown", "端口由无法匹配当前卡片身份的进程占用"
-            entry = self.status(app["id"])
-            misses = int(entry.get("attachedMisses") or 0) + 1
-            self._set_status(app["id"], attachedMisses=misses)
-            if misses < 2:
+            if self._attached_misses(app, missing=True) < 2:
                 return "unknown", "正在复验外部认领服务是否已经退出"
             return "stopped", None
         if PLATFORM.name == "windows":
@@ -4498,7 +4475,12 @@ class KeepAliveSupervisor:
                     identity = native_runtime_identity(app)
                 except (ConfigSchemaError, TypeError, ValueError) as exc:
                     return "unknown", str(exc)
-                terminal = _inspect_windows_terminal(identity)
+                try:
+                    inspection = PLATFORM.inspect_managed(identity)
+                except Exception:
+                    LOG.exception("Windows runtime observation failed: %s", app["id"])
+                    return "unknown", "无法确认 Windows 受管运行身份"
+                terminal = _verified_windows_terminal(identity, inspection)
                 if terminal is not None:
                     cleared, clear_status = _clear_windows_generation(
                         self.console.cfg, app, terminal
@@ -4508,12 +4490,12 @@ class KeepAliveSupervisor:
                     return "unknown", (
                         "Windows 运行终态清理尚未完成: %s" % clear_status
                     )
-                state = inspect_windows_runtime(app)
+                state = _windows_runtime_state(identity, inspection)
                 if state.get("running"):
                     return "running", None
                 return "unknown", state.get("issue")
             return "stopped", None
-        if managed_pids(app):
+        if managed_pids(app, require_complete=True):
             return "running", None
         return "stopped", None
 
@@ -4525,7 +4507,8 @@ class KeepAliveSupervisor:
                 issue.get("detail") or issue.get("title") or "配置不可用"
             )}
         port = app.get("port")
-        occupied = port_conflict_pids(scan_listeners(), port, app) if port else []
+        occupied = port_conflict_pids(
+            scan_listeners(require_complete=True), port, app) if port else []
         if occupied:
             return {
                 "ok": False,
@@ -4542,26 +4525,20 @@ class KeepAliveSupervisor:
             return {"ok": False, "error": "应用已被删除，已取消保活启动"}
         return {"ok": True, "pid": proc.pid}
 
-    def _start_app(self, app):
-        if elevated_favorite(app):
-            grant = app.get("keepAliveGrant") or {}
+    def _start_app(self, app, *, lease=None):
+        if elevated_favorite(app) or scheduled_task_path(app):
+            if not lease or not keep_alive_grant_matches_app(app):
+                return {"ok": False, "error": "特权保活缺少有效的启动租约"}
+            grant = app["keepAliveGrant"]
+            program = elevated_favorite(app)
             result = PLATFORM.keep_alive_grant_use(
-                grant.get("grantId"), app["id"], grant.get("bindingDigest"),
-                "launch",
-                self.status(app["id"]).get("leaseId"),
+                grant["grantId"], app["id"], grant["bindingDigest"],
+                "launch" if program else "run", lease,
             )
-            component = "programs"
+            component = "programs" if program else "scheduled"
         elif docker_resource(app):
             result = control_docker_app(DOCKER, app, True)
             component = "docker"
-        elif scheduled_task_path(app):
-            grant = app.get("keepAliveGrant") or {}
-            result = PLATFORM.keep_alive_grant_use(
-                grant.get("grantId"), app["id"], grant.get("bindingDigest"),
-                "run",
-                self.status(app["id"]).get("leaseId"),
-            )
-            component = "scheduled"
         else:
             result = self._start_managed(app)
             component = None
@@ -4595,18 +4572,11 @@ class KeepAliveSupervisor:
             return 2.0
         return 1.0
 
-    def run_once(self):
-        now = self.clock()
-        snapshot = self.console.cfg.snapshot()
+    def _due_checks(self, active, now):
+        """Apply intent, conflicts and retry deadlines before doing any I/O."""
         config_writable = bool(
             self.console.cfg.health_info().get("writable")
         )
-        active = [
-            app for app in snapshot.get("apps") or []
-            if app.get("keepAlive") is True
-            and app.get("desiredRunning") is True
-            and keep_alive_supported(app)
-        ]
         active_ids = {app["id"] for app in active}
         resource_owners = {}
         for app in active:
@@ -4622,6 +4592,8 @@ class KeepAliveSupervisor:
             for app_id in list(self._entries):
                 if app_id not in active_ids:
                     self._entries.pop(app_id, None)
+                    self._attached_miss_identity.pop(app_id, None)
+                    self._status_revision = object()
         for app in active:
             if self._stop.is_set():
                 break
@@ -4648,17 +4620,89 @@ class KeepAliveSupervisor:
             if (next_retry is None and isinstance(next_observe, (int, float))
                     and now < next_observe):
                 continue
+            yield app, entry
+
+    @staticmethod
+    def _running_batch(due):
+        """Confirm live macOS cards once per tick. Never infer a stop here."""
+        if PLATFORM.name != "macos" or len(due) < 2:
+            return set()
+        managed, attached = [], []
+        for app, _ in due:
+            if docker_resource(app) or elevated_favorite(app) or scheduled_task_path(app):
+                continue
+            if app.get("attached") is True:
+                attached.append(app)
+            elif app.get("runToken"):
+                managed.append(app)
+        if len(managed) + len(attached) < 2:
+            return set()
+        listeners = ListenerIndex(scan_listeners()) if attached else None
+        pids = {pid for app in attached for pid in listeners.pids_for(app.get("port"))}
+        verified, processes, _ = managed_process_index(managed, include_pids=pids)
+        running = {key for key, members in verified.items() if members}
+        owned = {pid for pid in pids
+                 if pid != SELF_PID and process_owned_by_current(processes.get(pid))}
+        cwds = lsof_cwds(owned) if owned else {}
+        running.update(app["id"] for app in attached
+                       if legacy_managed_pid(app, listeners, processes, cwds))
+        return running
+
+    @staticmethod
+    def _same_recovery_target(observed, current):
+        if current == observed:
+            return True
+        # The only expected edit during an observation is the authenticated
+        # Windows terminal-generation CAS, including its optional exit record.
+        if (PLATFORM.name != "windows" or observed.get("runtimeIdentity") is None
+                or current.get("runtimeIdentity") is not None
+                or observed.get("attached") or docker_resource(observed)
+                or elevated_favorite(observed) or scheduled_task_path(observed)):
+            return False
+        cleared = dict(observed, runtimeIdentity=None, lastPid=None, lastPgid=None,
+                       runToken=None, attached=False, lastExit=current.get("lastExit"))
+        return current == cleared
+
+    def run_once(self):
+        now = self.clock()
+        active = self.console.cfg.app_snapshots(
+            lambda app: app.get("keepAlive") is True
+            and app.get("desiredRunning") is True
+            and keep_alive_supported(app))
+        due = list(self._due_checks(active, now))
+        try:
+            running = self._running_batch(due)
+        except Exception:
+            # A failed bulk query must not prevent individual checks under lock.
+            LOG.debug("保活批量观察失败，逐项复验", exc_info=True)
+            running = set()
+        for app, entry in due:
+            if self._stop.is_set():
+                break
+            app_id = app["id"]
             operation_lock = self.console.try_app_operation(app_id)
             if operation_lock is None:
                 self._set_status(app_id, state="waiting", error=None)
                 continue
             try:
-                current = find_app(self.console.cfg.snapshot(), app_id)
+                current = self.console.cfg.app_snapshot(app_id)
                 if (current is None or current.get("keepAlive") is not True
                         or current.get("desiredRunning") is not True
                         or not keep_alive_supported(current)):
                     continue
-                observed, issue = self._observe(current)
+                if current.get("attached") is not True:
+                    self._attached_miss_identity.pop(app_id, None)
+                lease = None
+                if elevated_favorite(current) or scheduled_task_path(current):
+                    observed, issue, lease = self._observe_granted(current)
+                elif app_id in running and current == app:
+                    if current.get("attached") is True:
+                        self._attached_misses(current, missing=False)
+                    observed, issue = "running", None
+                else:
+                    # Missing, replaced or uncertain identities always get a
+                    # fresh per-card observation before any recovery action.
+                    observed, issue = self._observe(current)
                 next_observe = now + self._observe_interval(current)
                 if observed == "running":
                     running_since = entry.get("runningSince")
@@ -4692,11 +4736,15 @@ class KeepAliveSupervisor:
                         "保活启动后在稳定窗口内退出", now,
                     )
                     continue
-                current = find_app(self.console.cfg.snapshot(), app_id)
+                observed_app = current
+                current = self.console.cfg.app_snapshot(app_id)
                 if (current is None or current.get("keepAlive") is not True
-                        or current.get("desiredRunning") is not True):
+                        or current.get("desiredRunning") is not True
+                        or not keep_alive_supported(current)):
                     continue
-                result = self._start_app(current)
+                if not self._same_recovery_target(observed_app, current):
+                    continue
+                result = self._start_app(current, lease=lease)
                 if result.get("ok"):
                     self._set_status(
                         app_id, state="starting", nextRetryAt=None,
@@ -4707,6 +4755,13 @@ class KeepAliveSupervisor:
                     self._record_failure(
                         app_id, entry, result.get("error"), now
                     )
+            except PlatformScanError as exc:
+                if current.get("attached") is True:
+                    self._attached_misses(current, missing=False)
+                self._set_status(
+                    app_id, state="blocked", nextRetryAt=None,
+                    nextObserveAt=now + self._observe_interval(current), error=str(exc),
+                )
             except Exception as exc:
                 LOG.exception("保活检查失败: %s", app_id)
                 self._record_failure(app_id, entry, exc, now)
@@ -4888,12 +4943,16 @@ def _script_target(tokens, cwd):
     return None, False, False
 
 
-def inspect_app_health(app):
+def inspect_app_health(app, *, probes=None):
     """静态检查配置是否可运行；只读文件系统，绝不执行或展开用户命令。"""
     if PLATFORM.name == "windows":
         spec = app.get("commandSpec") or legacy_command_spec(
             app.get("command") or "")
         return static_preflight(spec, app.get("cwd"), "windows")
+    if probes is None:
+        probes = PreflightProbes(
+            launch_path=lambda: build_launch_env("health-check").get("PATH"),
+        )
     issues = []
 
     def add(kind, title, detail, fix, action):
@@ -4908,7 +4967,7 @@ def inspect_app_health(app):
 
     configured_cwd = app.get("cwd")
     cwd = configured_cwd or os.path.expanduser("~")
-    cwd_ok = os.path.isdir(cwd)
+    cwd_ok = probes.isdir(cwd)
     if configured_cwd and not cwd_ok:
         add(
             "cwd-missing", "工作目录不可用",
@@ -4927,21 +4986,21 @@ def inspect_app_health(app):
 
     script_path, direct, script_was_relative = _script_target(tokens, cwd)
     if script_path and (cwd_ok or not script_was_relative):
-        if not os.path.isfile(script_path):
+        if not probes.isfile(script_path):
             add(
                 "script-missing", "脚本不可用",
                 "找不到脚本：%s" % script_path,
                 "编辑这个任务，重新选择脚本或修改执行命令。",
                 "pick-script",
             )
-        elif not os.access(script_path, os.R_OK):
+        elif not probes.access(script_path, os.R_OK):
             add(
                 "path-unreadable", "脚本不可读取",
                 "当前用户没有读取权限：%s" % script_path,
                 "检查脚本权限，或重新选择一个可读取的脚本。",
                 "pick-script",
             )
-        elif direct and not os.access(script_path, os.X_OK):
+        elif direct and not probes.access(script_path, os.X_OK):
             add(
                 "script-not-executable", "脚本不可执行",
                 "直接运行的脚本没有执行权限：%s" % script_path,
@@ -4959,11 +5018,10 @@ def inspect_app_health(app):
     if executable and not direct and executable_base not in SHELL_BUILTINS:
         if "/" in executable:
             runtime = _resolve_command_path(executable, cwd)
-            runtime_ok = os.path.isfile(runtime) and os.access(runtime, os.X_OK)
+            runtime_ok = probes.isfile(runtime) and probes.access(runtime, os.X_OK)
         else:
             runtime = executable
-            runtime_ok = bool(shutil.which(
-                executable, path=build_launch_env("health-check").get("PATH")))
+            runtime_ok = bool(probes.which(executable, path=probes.launch_path()))
         if not runtime_ok:
             add(
                 "runtime-missing", "找不到 %s" % executable_base,
@@ -6372,8 +6430,9 @@ class ConsoleServer(ThreadingHTTPServer):
         self._console_action = None
         self._console_helper_pid = None
         self.keep_alive_supervisor = None
+        self.state_event_frames = StateEventFrames()
         # 长连接广播复用同一份快照缓存；没有订阅者时不构建任何快照。
-        STATE_BROADCASTER.bind(
+        self._state_binding = STATE_BROADCASTER.bind(
             self.state_snapshot, self.keep_alive_fingerprint
         )
 
@@ -6381,15 +6440,11 @@ class ConsoleServer(ThreadingHTTPServer):
         return get_state_snapshot(self.cfg, self.console_port)
 
     def keep_alive_fingerprint(self):
-        """保活状态按会话投影，不参与共享快照；广播时单独作为变更信号。"""
+        """保活状态自带修订标记，巡检时无需复制配置。"""
         supervisor = self.keep_alive_supervisor
         if supervisor is None:
             return None
-        apps = self.cfg.snapshot().get("apps") or []
-        return json.dumps(
-            [supervisor.status(app.get("id")) for app in apps],
-            ensure_ascii=False, sort_keys=True, default=str,
-        )
+        return supervisor.status_revision()
 
     def _prune_control_sessions(self, now):
         self._browser_bootstraps = {
@@ -6431,17 +6486,23 @@ class ConsoleServer(ThreadingHTTPServer):
             }
             return session_id
 
-    def authenticate_browser_session(self, session_id):
+    def authenticate_browser_session(self, session_id, *, refresh=True):
+        access = self.browser_session_access(session_id, refresh=refresh)
+        return session_id if access is not None else None
+
+    def browser_session_access(self, session_id, *, refresh):
+        """Check validity and elevation under one lock. None means expired or absent."""
         if not isinstance(session_id, str):
             return None
-        now = time.monotonic()
         with self._control_sessions_guard:
+            now = time.monotonic()
             self._prune_control_sessions(now)
             session = self._control_sessions.get(session_id)
             if session is None:
                 return None
-            session["lastSeen"] = now
-            return session_id
+            if refresh:
+                session["lastSeen"] = now
+            return bool(session.get("elevated"))
 
     def issue_tailscale_browser_session(self, login):
         if (not isinstance(login, str) or len(login) > 320
@@ -6481,14 +6542,6 @@ class ConsoleServer(ThreadingHTTPServer):
     def wake_keep_alive(self):
         if self.keep_alive_supervisor is not None:
             self.keep_alive_supervisor.wake()
-
-    def keep_alive_status(self, app_id):
-        if self.keep_alive_supervisor is not None:
-            return self.keep_alive_supervisor.status(app_id)
-        return {
-            "state": "disabled", "attempts": 0,
-            "nextRetryAt": None, "error": None,
-        }
 
     def handle_error(self, request, client_address):
         """空闲连接超时 / 客户端中途断开属正常现象，不刷 traceback。"""
@@ -6573,17 +6626,24 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _project_state_authorization(self, state):
-        browser_authorized = bool(
+    def _state_session_authorized(self, state):
+        return bool(
             self.control_auth_kind == "browser"
             and self.control_session_id
             and self.server.browser_session_elevated(self.control_session_id)
+            and (state.get("elevationBroker") or {}).get("unlocked")
         )
+
+    def _project_state_authorization(self, state):
+        return self._project_state(
+            state, self._state_session_authorized(state),
+            self.server.keep_alive_supervisor,
+        )
+
+    @staticmethod
+    def _project_state(state, session_authorized, supervisor):
         projected = dict(state)
         broker = dict(projected.get("elevationBroker") or {})
-        session_authorized = bool(
-            browser_authorized and broker.get("unlocked")
-        )
         broker["sessionAuthorized"] = session_authorized
         projected["elevationBroker"] = broker
         apps = []
@@ -6594,8 +6654,11 @@ class Handler(BaseHTTPRequestHandler):
                 or row.get("keepAlivePersistentAuthorization")
                 or session_authorized
             )
-            row["keepAliveStatus"] = self.server.keep_alive_status(
-                row.get("id")
+            row["keepAliveStatus"] = (
+                supervisor.status(row.get("id")) if supervisor is not None else {
+                    "state": "disabled", "attempts": 0,
+                    "nextRetryAt": None, "error": None,
+                }
             )
             if not row.get("elevated"):
                 apps.append(row)
@@ -6609,6 +6672,39 @@ class Handler(BaseHTTPRequestHandler):
             apps.append(row)
         projected["apps"] = apps
         return projected
+
+    def _stream_session_access(self, visible):
+        if self.control_auth_kind == "cli":
+            return False
+        if self.control_auth_kind != "browser":
+            return None
+        return self.server.browser_session_access(self.control_session_id, refresh=visible)
+
+    def _state_event_frame(self, version, state, *, visible=False):
+        """Return the frame, or None if the browser session is no longer valid."""
+        authorized = self._state_session_authorized(state)
+        for _ in range(2):
+            supervisor = self.server.keep_alive_supervisor
+            fingerprint = supervisor.status_revision() if supervisor is not None else None
+            frame = self.server.state_event_frames.encode(
+                version, state, fingerprint=fingerprint, authorized=authorized,
+                project=functools.partial(self._project_state, state, authorized, supervisor),
+            )
+            stable = fingerprint is self.server.keep_alive_fingerprint()
+            # A lock can complete while even a cached frame is waiting. Check
+            # expiry and elevation together after encoding, before socket I/O.
+            elevated = self._stream_session_access(visible)
+            if elevated is None:
+                return None
+            current = bool(elevated and (state.get("elevationBroker") or {}).get("unlocked"))
+            if stable and authorized == current:
+                return frame
+            authorized = current
+        # Even the retry raced a lock or a revision. Do not spin or send a
+        # possibly revoked control flag. The next frame will recheck normally.
+        frame = encode_state_event(version, self._project_state(
+            state, False, self.server.keep_alive_supervisor))
+        return frame if self._stream_session_access(visible) is not None else None
 
     def _parsed_request_host(self):
         """Return (hostname, port) only for the exact local console origin."""
@@ -6672,13 +6768,13 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError):
             return False
 
-    def _has_control_cookie(self):
+    def _has_control_cookie(self, *, refresh=True):
         try:
             cookie = SimpleCookie()
             cookie.load(self.headers.get("Cookie") or "")
             morsel = cookie.get("console_session")
             return self.server.authenticate_browser_session(
-                morsel.value if morsel else None)
+                morsel.value if morsel else None, refresh=refresh)
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -6706,7 +6802,8 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def authorize_request(self, mutating=False, content_kind=None,
-                          require_auth=False, allow_unauthenticated=False):
+                          require_auth=False, allow_unauthenticated=False,
+                          refresh_session=True):
         """Enforce the loopback browser trust boundary.
 
         Browser writes require exact same-origin metadata plus the HttpOnly
@@ -6726,7 +6823,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny_request(403, "拒绝跨站控制请求")
         if origin and not self._same_origin(origin, host):
             return self._deny_request(403, "请求 Origin 不是当前控制台")
-        self.control_session_id = self._has_control_cookie()
+        self.control_session_id = self._has_control_cookie(refresh=refresh_session)
         self.control_auth_kind = (
             "browser" if self.control_session_id else
             "cli" if self._has_cli_bearer() else None
@@ -6848,12 +6945,10 @@ class Handler(BaseHTTPRequestHandler):
         return data, None
 
     def _get_app_or_404(self, app_id):
-        cfg = self.server.cfg.snapshot()
-        app = find_app(cfg, app_id)
+        app = self.server.cfg.app_snapshot(app_id)
         if app is None:
             self.send_err(404, "应用不存在")
-            return None, None
-        return cfg, app
+        return app
 
     def _read_json_request(self):
         data, error = self.read_json_body()
@@ -6919,7 +7014,9 @@ class Handler(BaseHTTPRequestHandler):
             path = parsed.path
             if not self.authorize_request(
                     require_auth=path.startswith("/api/")
-                    and path != "/api/health"):
+                    and path != "/api/health",
+                    # Background EventSource reconnects are not user activity.
+                    refresh_session=path != "/api/events" or self._stream_visible(parsed.query)):
                 return
             if path == "/favicon.ico":
                 self.serve_static("/assets/favicon.ico")
@@ -6961,15 +7058,20 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._handle_request_error("GET", e)
 
+    @staticmethod
+    def _stream_visible(query):
+        params = urllib.parse.parse_qs(query or "")
+        return (params.get("visible") or ["1"])[0] != "0"
+
     def handle_state_events(self, query):
         """状态变更长连接（SSE）：页面按事件刷新，不再按固定频率轮询。
 
         连接有明确生命期：到点主动结束，浏览器 EventSource 会自动重连并
         重新校验会话，一次授权不会换到永不过期的推送。
         """
-        params = urllib.parse.parse_qs(query or "")
-        visible = (params.get("visible") or ["1"])[0] != "0"
-        subscription = STATE_BROADCASTER.subscribe(visible=visible)
+        subscription = STATE_BROADCASTER.subscribe(
+            visible=self._stream_visible(query), binding=self.server._state_binding,
+        )
         try:
             self.close_connection = True
             self.send_response(200)
@@ -6982,30 +7084,20 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             deadline = time.monotonic() + STATE_STREAM_MAX_SEC
             while time.monotonic() < deadline:
-                # 只有页面可见时才续期控制会话：后台标签页不会无限延长授权。
-                if (subscription.visible
-                        and self.control_auth_kind == "browser"
-                        and self.server.authenticate_browser_session(
-                            self.control_session_id) is None):
-                    break
                 item = STATE_BROADCASTER.wait(
                     subscription, timeout=STATE_HEARTBEAT_SEC
                 )
                 if subscription.closed:
                     break
                 if item is None:
-                    self.wfile.write(b"event: heartbeat\ndata: {}\n\n")
-                    self.wfile.flush()
-                    continue
-                version, state = item
-                payload = json.dumps({
-                    "version": version,
-                    "state": self._project_state_authorization(state),
-                }, ensure_ascii=False).encode("utf-8")
-                self.wfile.write(
-                    b"id: " + str(version).encode("ascii") +
-                    b"\nevent: state\ndata: " + payload + b"\n\n"
-                )
+                    if self._stream_session_access(subscription.visible) is None:
+                        break
+                    frame = b"event: heartbeat\ndata: {}\n\n"
+                else:
+                    frame = self._state_event_frame(*item, visible=subscription.visible)
+                if frame is None or subscription.closed:
+                    break
+                self.wfile.write(frame)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
@@ -7108,7 +7200,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(data, 200, ctype, set_cookie=False)
 
     def handle_logs(self, app_id, query):
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         tail = self._parse_log_tail(query)
@@ -7708,7 +7800,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_fetch_favicon(self, app_id):
         """抓取应用有效端口对应站点的 favicon，存为 data/icons/fav-{id}.{ext}。
         优先级低于用户自定义 icon/glyph，仅作兜底。"""
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         live = set(managed_pids(app))
@@ -7789,7 +7881,7 @@ class Handler(BaseHTTPRequestHandler):
         valid, expected_generation = self._expected_generation(data)
         if not valid:
             return
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         if not self._generation_matches(app, expected_generation):
@@ -7806,7 +7898,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_app_cas_failure(desired_status)
                 return
             self.server.wake_keep_alive()
-            app = find_app(self.server.cfg.snapshot(), app_id)
+            app = self.server.cfg.app_snapshot(app_id)
             if keep_alive_requires_elevation(app) and persistent_authorized:
                 self.send_json({
                     "ok": True,
@@ -7969,7 +8061,7 @@ class Handler(BaseHTTPRequestHandler):
         valid, expected_generation = self._expected_generation(data)
         if not valid:
             return
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         desired_status, _ = set_keep_alive_desired(
@@ -7979,7 +8071,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_app_cas_failure(desired_status)
             return
         self.server.wake_keep_alive()
-        app = find_app(self.server.cfg.snapshot(), app_id)
+        app = self.server.cfg.app_snapshot(app_id)
         if elevated_task(app):
             if not self._require_browser_session(elevated=True):
                 return
@@ -8032,7 +8124,8 @@ class Handler(BaseHTTPRequestHandler):
             result = stop_elevated_program_app(
                 PLATFORM, app, expected_processes, force=force
             )
-            if result.get("ok"):
+            if result.get("ok") or result.get("code") in (
+                    "PROGRAM_OBSERVATION_MISMATCH", "PROGRAM_STOP_UNVERIFIED"):
                 clear_platform_snapshot_cache("programs")
                 invalidate_state_cache()
             self.send_json(result, 200 if result.get("ok") else 409)
@@ -8122,7 +8215,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(enabled, bool):
             self.send_err(400, "enabled 必须是布尔值", "INVALID_REQUEST")
             return
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         if (PLATFORM.name == "windows"
@@ -8162,7 +8255,7 @@ class Handler(BaseHTTPRequestHandler):
         valid, expected_generation = self._expected_generation(data)
         if not valid:
             return
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         if not self._generation_matches(app, expected_generation):
@@ -8340,7 +8433,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(enabled, bool):
             self.send_err(400, "enabled 必须是布尔值", "INVALID_REQUEST")
             return
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         if (PLATFORM.name == "windows"
@@ -8451,7 +8544,7 @@ class Handler(BaseHTTPRequestHandler):
                 "attach_external", "当前平台或阶段禁止认领外部进程"
             )
             return
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         data, err = self.read_json_body()
@@ -8487,7 +8580,7 @@ class Handler(BaseHTTPRequestHandler):
         valid, expected_generation = self._expected_generation(data)
         if not valid:
             return
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         if elevated_favorite(app):
@@ -8540,7 +8633,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_app_cas_failure(desired_status)
                 return
             self.server.wake_keep_alive()
-            app = find_app(self.server.cfg.snapshot(), app_id)
+            app = self.server.cfg.app_snapshot(app_id)
 
         if PLATFORM.name == "windows":
             stopped = stop_windows_app(
@@ -8560,7 +8653,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"端口 {port} 已被 PID {occupied[0]} 占用，旧应用已停止",
                 )
                 return
-            current = find_app(self.server.cfg.snapshot(), app_id)
+            current = self.server.cfg.app_snapshot(app_id)
             if current is None:
                 self.send_err(404, "应用已被删除")
                 return
@@ -8580,8 +8673,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_err(409, f"端口 {port} 已被 PID {occupied[0]} 占用，旧应用已停止")
             return
 
-        latest = self.server.cfg.snapshot()
-        current = find_app(latest, app_id)
+        current = self.server.cfg.app_snapshot(app_id)
         if not current:
             self.send_err(404, "应用已被删除")
             return
@@ -8598,7 +8690,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @serialized_app_operation
     def handle_icon_upload(self, app_id):
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         try:
@@ -8672,7 +8764,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(stop_before_update, bool):
                 self.send_err(400, "stopBeforeUpdate 必须是布尔值")
                 return
-            _, app = self._get_app_or_404(m.group(1))
+            app = self._get_app_or_404(m.group(1))
             if app is None:
                 return
             if not self._generation_matches(app, expected_generation):
@@ -8730,7 +8822,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.cfg.update(lambda current: clear_grant(
                         current, find_app(current, m.group(1))
                     ))
-                app = find_app(self.server.cfg.snapshot(), m.group(1))
+                app = self.server.cfg.app_snapshot(m.group(1))
             stopped_for_update = False
             if (PLATFORM.name == "windows" and lifecycle_changed
                     and elevated_task(app)):
@@ -8781,7 +8873,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_app_cas_failure(desired_status)
                     return
                 self.server.wake_keep_alive()
-                app = find_app(self.server.cfg.snapshot(), m.group(1))
+                app = self.server.cfg.app_snapshot(m.group(1))
                 stopped = stop_windows_app(
                     self.server.cfg,
                     app,
@@ -8816,7 +8908,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_app_cas_failure(desired_status)
                     return
                 self.server.wake_keep_alive()
-                app = find_app(self.server.cfg.snapshot(), m.group(1))
+                app = self.server.cfg.app_snapshot(m.group(1))
                 ok, stop_error, stopped_for_update = stop_app_for_update(
                     self.server.cfg, app)
                 if not ok:
@@ -8921,7 +9013,7 @@ class Handler(BaseHTTPRequestHandler):
         valid, expected_generation = self._expected_generation(data)
         if not valid:
             return
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         if not self._generation_matches(app, expected_generation):
@@ -8932,7 +9024,7 @@ class Handler(BaseHTTPRequestHandler):
         if desired_status != "applied":
             self._send_app_cas_failure(desired_status)
             return
-        app = find_app(self.server.cfg.snapshot(), app_id)
+        app = self.server.cfg.app_snapshot(app_id)
         stopped_for_delete = False
         terminal_identity = None
         if PLATFORM.name == "windows" and elevated_task(app):
@@ -9061,7 +9153,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @serialized_app_operation
     def handle_icon_delete(self, app_id):
-        _, app = self._get_app_or_404(app_id)
+        app = self._get_app_or_404(app_id)
         if app is None:
             return
         for ext in ICON_EXTS:

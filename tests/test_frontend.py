@@ -193,7 +193,7 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
 
     def test_tactical_editorial_motion_omits_sweeping_light_effects(self):
         ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
-        core = (ROOT / "static/js/core.js").read_text(encoding="utf-8")
+        dom = (ROOT / "static/js/dom.js").read_text(encoding="utf-8")
 
         self.assertNotIn("@keyframes telemetry-sweep", ops)
         self.assertIn("@keyframes status-pulse", ops)
@@ -208,10 +208,10 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
             "node.classList.remove('flash');\n"
             "  void node.offsetWidth;\n"
             "  node.classList.add('flash');",
-            core,
+            dom,
         )
-        self.assertIn("node.classList.add('anim-out')", core)
-        self.assertIn("node.remove()", core)
+        self.assertIn("node.classList.add('anim-out')", dom)
+        self.assertIn("node.remove()", dom)
 
         app = (ROOT / "static/app.js").read_text(encoding="utf-8")
         self.assertIn("classList.add('is-leaving')", app)
@@ -343,7 +343,7 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
             self.assertIn(f"'{status}'", core)
         self.assertIn("taskStatus === 'canceled' ? '已取消' : '已中止'", launchpad)
         self.assertIn("app.health && app.health.blocking", launchpad)
-        self.assertIn("r.primary.disabled = blocked", launchpad)
+        self.assertIn("setDisabled(r.primary, blocked)", launchpad)
         self.assertIn("配置与运行诊断", launchpad)
         self.assertIn("const isTask = modalKind === 'task'", overlays)
         self.assertIn("const stopVerb = isTask ? '中止任务' : '停止服务'", overlays)
@@ -480,7 +480,7 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
         widgets = (ROOT / "static/js/widgets.js").read_text(encoding="utf-8")
         ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
 
-        self.assertIn("banner.dataset.connection = ok ? 'up' : 'down'", app)
+        self.assertIn("setAttr(banner, 'data-connection', ok ? 'up' : 'down')", app)
         self.assertIn("banner.dataset.connection === 'down'", widgets)
         self.assertIn("attributeFilter: ['data-connection']", widgets)
         self.assertNotIn("banner.classList.contains('show')", widgets)
@@ -540,8 +540,9 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
 
         self.assertIn("function consoleLifecycleSupported()", app)
         self.assertIn("return hasCapability('restart_console');", app)
-        self.assertIn("restartConsoleBtn.disabled = !lifecycleSupported", app)
-        self.assertIn("stopConsoleBtn.disabled = !lifecycleSupported", app)
+        self.assertIn("const disabled = !lifecycleSupported", app)
+        self.assertIn("setDisabled(restartConsoleBtn, disabled)", app)
+        self.assertIn("setDisabled(stopConsoleBtn, disabled)", app)
         self.assertEqual(app.count("if (!consoleLifecycleSupported()) return;"), 2)
         self.assertGreaterEqual(app.count("if (!consoleLifecycleSupported()) {"), 2)
 
@@ -601,9 +602,9 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
         self.assertIn(": hasCapability('kill_external')", launchpad)
         self.assertGreaterEqual(overlays.count("hasCapability('kill_external')"), 2)
         self.assertIn("pendingAttach = hasCapability('attach_external')", overlays)
-        self.assertIn("r.kill.hidden = !hasCapability('kill_external')", services)
+        self.assertIn("setHidden(r.kill, !hasCapability('kill_external'))", services)
         self.assertIn("if (!hasCapability('kill_external')) return;", services)
-        self.assertIn("batchStop.hidden = !canStop", widgets)
+        self.assertIn("setHidden(batchStop, !canStop)", widgets)
         self.assertGreaterEqual(widgets.count("if (!hasCapability('stop_managed'))"), 2)
 
     def test_phase4_lifecycle_mutations_freeze_generation_and_fail_closed(self):
@@ -847,20 +848,13 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
         self.assertIn("lostpointercapture', onLostCapture", source)
         self.assertIn("beginDrag(card, ev, pointerId)", source)
 
-    def test_add_cards_stay_after_existing_cards(self):
+    def test_add_cards_remain_mounted_during_refresh(self):
         source = (ROOT / "static/js/launchpad.js").read_text(encoding="utf-8")
-        for statement in (
-            "svcGrid.append(addSvc)",
-            "taskGrid.append(addTask)",
-            "programGrid.append(addProgram)",
-        ):
-            self.assertIn(statement, source)
-        for statement in (
-            "svcGrid.prepend(addSvc)",
-            "taskGrid.prepend(addTask)",
-            "programGrid.prepend(addProgram)",
-        ):
-            self.assertNotIn(statement, source)
+        body = source.split("export function renderLaunchpad(", 1)[1].split("\n}", 1)[0]
+        for grid in ("svcGrid", "taskGrid", "programGrid"):
+            self.assertIn(f"reconcile({grid},", body)
+        for method in ("remove", "prepend", "append"):
+            self.assertNotIn(f".{method}(", body)
 
     def test_launchpad_cards_expose_runtime_and_privilege_sources(self):
         source = (ROOT / "static/js/launchpad.js").read_text(encoding="utf-8")

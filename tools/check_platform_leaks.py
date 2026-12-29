@@ -8,7 +8,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BANNED_IMPORTS = {"fcntl", "psutil", "win32api", "win32con", "win32event", "win32job"}
+BANNED_IMPORTS = {"fcntl", "psutil", "win32api", "win32con", "win32event", "win32job",
+                  "pythoncom", "win32com", "pywintypes", "win32ui", "win32security"}
 BANNED_OS_CALLS = {"execv", "getuid", "getpgid", "getpgrp", "kill", "killpg"}
 BANNED_COMMANDS = {"lsof", "ps", "osascript"}
 
@@ -48,6 +49,10 @@ def platform_leaks(path: Path) -> list[str]:
 
 def main() -> int:
     leaks = platform_leaks(ROOT / "server.py")
+    core = ROOT / "localops"
+    for path in sorted(core.rglob("*.py")):
+        if path.relative_to(core).parts[0] not in {"platform", "windows"}:
+            leaks.extend(platform_leaks(path))
     if leaks:
         print("Shared-core platform leaks:")
         for leak in leaks:

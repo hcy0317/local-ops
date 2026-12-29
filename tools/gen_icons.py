@@ -28,7 +28,8 @@ def main():
     js = ("/* Lucide 图标库（vendored, lucide-static, ISC）— 运行时零网络。\n"
           "   由 tools/gen_icons.py 生成，勿手改。 */\n"
           "window.LUCIDE = " + json.dumps(out, ensure_ascii=False) + ";\n")
-    open(OUT, "w", encoding="utf-8").write(js)
+    with open(OUT, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(js)
     print("icons.js: %d icons, %d bytes" % (len(out), os.path.getsize(OUT)))
 
 if __name__ == "__main__":

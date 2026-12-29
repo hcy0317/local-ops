@@ -19,6 +19,11 @@ import stat
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
+from localops.config_schema import (
+    CURRENT_SCHEMA_VERSION as SUPPORTED_SCHEMA_VERSION,
+    RUNTIME_FIELDS as _RUNTIME_FIELDS,
+    normalize_import_config,
+)
 from localops.command_spec import (
     CommandSpecError,
     is_local_windows_path,
@@ -29,17 +34,9 @@ from localops.command_spec import (
 
 MAX_SOURCE_BYTES = 1 * 1024 * 1024
 MAX_RECORD_BYTES = 16 * 1024 * 1024
-SUPPORTED_SCHEMA_VERSION = 5
 _HASH_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 _PREVIEW_PATTERN = re.compile(
     r"sha256:([0-9a-f]{64})\.([0-9a-f]{64})"
-)
-_RUNTIME_FIELDS = (
-    "lastPid",
-    "lastPgid",
-    "runToken",
-    "runtimeIdentity",
-    "lastExit",
 )
 
 
@@ -433,7 +430,7 @@ def _build_preview(
     path_mappings: object,
     target_config: Mapping[str, object],
     *,
-    normalize_config: Callable[[Mapping[str, object]], Mapping[str, object]],
+    normalize_config: Callable[[Mapping[str, object]], Mapping[str, object]] = normalize_import_config,
     path_exists: Callable[[str], bool],
 ) -> tuple[dict[str, object], bytes, dict[str, object], list[dict[str, str]]]:
     _normalized_path, source_bytes = _read_regular_file(
@@ -533,7 +530,7 @@ def preview_import(
     path_mappings: object,
     target_config: Mapping[str, object],
     *,
-    normalize_config: Callable[[Mapping[str, object]], Mapping[str, object]],
+    normalize_config: Callable[[Mapping[str, object]], Mapping[str, object]] = normalize_import_config,
     path_exists: Callable[[str], bool] = os.path.isdir,
 ) -> dict[str, object]:
     """Validate and classify an explicit import without writing any file."""
@@ -761,7 +758,7 @@ def commit_import(
     records_dir: str,
     get_target: Callable[[], Mapping[str, object]],
     replace_target: Callable[[str, Mapping[str, object]], object],
-    normalize_config: Callable[[Mapping[str, object]], Mapping[str, object]],
+    normalize_config: Callable[[Mapping[str, object]], Mapping[str, object]] = normalize_import_config,
     ensure_private_file: Callable[[str], None] | None = None,
     path_exists: Callable[[str], bool] = os.path.isdir,
 ) -> dict[str, object]:
@@ -974,7 +971,7 @@ def rollback_import(
     records_dir: str,
     get_target: Callable[[], Mapping[str, object]],
     replace_target: Callable[[str, Mapping[str, object]], object],
-    normalize_config: Callable[[Mapping[str, object]], Mapping[str, object]],
+    normalize_config: Callable[[Mapping[str, object]], Mapping[str, object]] = normalize_import_config,
     ensure_private_file: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
     """Restore the private pre-import backup when postHash still matches."""

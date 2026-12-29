@@ -43,6 +43,40 @@ COMMON_REQUIRED_FILES = (
     "Makefile",
     "server.py",
     "localops/command_spec.py",
+    "localops/config_schema.py",
+    "localops/config_store.py",
+    "localops/http/__init__.py",
+    "localops/http/app_actions.py",
+    "localops/http/apps.py",
+    "localops/http/auth.py",
+    "localops/http/diagnostics.py",
+    "localops/http/operations.py",
+    "localops/http/resources.py",
+    "localops/http/server.py",
+    "localops/http/sse.py",
+    "localops/http/static_assets.py",
+    "localops/http/system.py",
+    "localops/runtime_context.py",
+    "localops/runtime_paths.py",
+    "localops/services/__init__.py",
+    "localops/services/app_actions.py",
+    "localops/services/app_icons.py",
+    "localops/services/app_mutations.py",
+    "localops/services/commands.py",
+    "localops/services/console_control.py",
+    "localops/services/diagnostics.py",
+    "localops/services/keepalive.py",
+    "localops/services/keepalive_policy.py",
+    "localops/services/lifecycle.py",
+    "localops/services/log_service.py",
+    "localops/services/state_service.py",
+    "localops/settings.py",
+    "localops/telemetry/__init__.py",
+    "localops/telemetry/identity.py",
+    "localops/telemetry/origin.py",
+    "localops/telemetry/process_index.py",
+    "localops/telemetry/snapshot_caches.py",
+    "localops/telemetry/views.py",
     "localops/config_import.py",
     "localops/observation_cache.py",
     "localops/state_events.py",
@@ -75,7 +109,16 @@ MACOS_REQUIRED_FILES = (
 WINDOWS_REQUIRED_FILES = (
     "requirements-windows.txt",
     "requirements-build-windows.txt",
-    "localops/platform/windows.py",
+    "localops/platform/windows/__init__.py",
+    "localops/platform/windows/_compat.py",
+    "localops/platform/windows/acl.py",
+    "localops/platform/windows/broker_client.py",
+    "localops/platform/windows/desktop.py",
+    "localops/platform/windows/facade.py",
+    "localops/platform/windows/lifecycle.py",
+    "localops/platform/windows/scheduled_tasks.py",
+    "localops/platform/windows/telemetry.py",
+    "localops/windows/broker_layout.py",
     "localops/windows/__init__.py",
     "localops/windows/job_object.py",
     "localops/windows/packaged_entry.py",
@@ -288,6 +331,62 @@ def check_python_syntax() -> str:
         except (OSError, SyntaxError, UnicodeError) as exc:
             raise CheckError(f"{path.relative_to(ROOT)}: {exc}") from exc
     return f"{len(paths)} 个 Python 文件"
+
+
+def check_backend_imports() -> str:
+    """Check eager imports without loading a native adapter or starting the CLI."""
+    from graphlib import CycleError, TopologicalSorter
+    from importlib.util import resolve_name
+
+    def imports(node, package):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return  # Lazy platform dispatch is not a module initialization edge.
+        if isinstance(node, ast.Import):
+            yield from (item.name for item in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = resolve_name("." * node.level + (node.module or ""), package)
+            yield base
+            yield from (f"{base}.{item.name}" for item in node.names)
+        else:
+            for child in ast.iter_child_nodes(node):
+                yield from imports(child, package)
+
+    files = {"server": ROOT / "server.py"}
+    for path in sorted((ROOT / "localops").rglob("*.py")):
+        name = ".".join(path.relative_to(ROOT).with_suffix("").parts)
+        files[name.removesuffix(".__init__")] = path
+
+    def layer(name):
+        if name == "server":
+            return 5
+        if name.startswith("localops.http"):
+            return 4
+        if name.startswith("localops.services"):
+            return 3
+        return 1
+
+    graph = {}
+    for name, path in files.items():
+        package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        graph[name] = set(imports(tree, package)).intersection(files)
+        for dependency in graph[name]:
+            require(layer(dependency) <= layer(name), f"反向依赖: {name} -> {dependency}")
+    try:
+        order = tuple(TopologicalSorter(graph).static_order())
+    except CycleError as exc:
+        raise CheckError("后端循环导入: " + " -> ".join(exc.args[1])) from exc
+
+    # The packaged entry imports server. Shared modules must be visible to
+    # PyInstaller through that static graph, not a runtime-only string lookup.
+    reachable = {"server"}
+    for name in reversed(order):
+        if name in reachable:
+            reachable.update(graph[name])
+    for name in graph:
+        if name.startswith(("localops.http.", "localops.services.", "localops.telemetry.")):
+            require(name in reachable, f"{name}: 入口未静态引用")
+    return f"{len(graph) - 1} 个模块 + server，{sum(map(len, graph.values()))} 条导入边"
 
 
 def check_javascript_syntax() -> str:
@@ -749,6 +848,7 @@ def main() -> int:
             ("Common 必要文件", lambda: check_required_files("common")),
             ("Common 版本", check_common_version),
             ("Common Python 语法", check_python_syntax),
+            ("Common 后端导入边界", check_backend_imports),
             ("Common JavaScript 语法", check_javascript_syntax),
             ("Common JavaScript 模块绑定", check_javascript_bindings),
             ("Common 开发依赖锁定", lambda: check_dev_requirements("common")),

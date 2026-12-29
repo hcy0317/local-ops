@@ -1,0 +1,29 @@
+import logging
+import re
+
+
+HOST = "127.0.0.1"
+PORT_START = 9600
+PORT_TRIES = 10
+SUBPROCESS_TIMEOUT = 5          # lsof/ps 等子进程超时（秒）
+MAX_ICON_BYTES = 5 * 1024 * 1024
+MAX_JSON_BYTES = 1 * 1024 * 1024
+MAX_DETECT_FILE_BYTES = 2 * 1024 * 1024
+MAX_LOG_BYTES = 10 * 1024 * 1024
+LOG_BACKUPS = 3
+LOG_MAINTENANCE_SEC = 30
+BROWSER_BOOTSTRAP_TTL_SEC = 60.0
+CONTROL_SESSION_IDLE_SEC = 8 * 60 * 60
+TAILSCALE_PROXY_AUTH_HEADER = "X-LocalOps-Tailscale-Proxy-Authorization"
+TAILSCALE_USER_LOGIN_HEADER = "Tailscale-User-Login"
+TAILSCALE_LOGIN_RE = re.compile(r"^[^\s@]+@[^\s@]+$")
+TAILSCALE_PROXY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+STARTUP_PROBE_SEC = 0.25
+APP_STOP_TIMEOUT_SEC = 5.0
+RUN_TOKEN_ENV = "CONSOLE_RUN_TOKEN"
+RUN_TOKEN_ARG_PREFIX = "console-run:"
+TASK_CANCELED_EXIT_CODE = 130
+
+
+ICON_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".ico")
+LOG = logging.getLogger("console")

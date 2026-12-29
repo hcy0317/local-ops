@@ -34,6 +34,12 @@ def encode_state_event(version, projected):
     ))
 
 
+class _FrameSlot:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.data = None
+
+
 class StateEventFrames:
     """每个控制台只缓存最新一帧的两种权限投影，不保留会话或投影回调。"""
 
@@ -45,19 +51,27 @@ class StateEventFrames:
         self._frames = {}
 
     def encode(self, version, state, *, fingerprint, authorized, project):
-        # 同一帧只投影和编码一次，慢连接的实际写入在锁外完成。
+        # Reserve a per-projection slot. Replacing the dictionary detaches any
+        # in-flight old encoders so they cannot publish into a newer frame.
         with self._lock:
             if version < self._version:
-                return encode_state_event(version, project())
-            if (version != self._version or state is not self._state
-                    or fingerprint != self._fingerprint):
-                self._version = version
-                self._state = state
-                self._fingerprint = fingerprint
-                self._frames.clear()
-            if authorized not in self._frames:
-                self._frames[authorized] = encode_state_event(version, project())
-            return self._frames[authorized]
+                slot = None
+            else:
+                if (version != self._version or state is not self._state
+                        or fingerprint != self._fingerprint):
+                    self._version = version
+                    self._state = state
+                    self._fingerprint = fingerprint
+                    self._frames = {}
+                slot = self._frames.get(authorized)
+                if slot is None:
+                    slot = self._frames[authorized] = _FrameSlot()
+        if slot is None:
+            return encode_state_event(version, project())
+        with slot.lock:
+            if slot.data is None:
+                slot.data = encode_state_event(version, project())
+            return slot.data
 
 
 class Subscription:

@@ -2,12 +2,14 @@
 /* ============================================================
    app.js — 入口：视图切换 / 轮询 / 命令面板 / 总控台自身
    ============================================================ */
+import { createPalette } from './js/palette.js';
+import { registerRuntimeHandlers, openCommandPalette } from './js/runtime-bus.js';
 import { $, el, setText, setAttr, setHidden, setDisabled, setChildren } from './js/dom.js';
 import { icon, escapeHtml,
   post, act, toast, state, DISCONNECTED_TEXT, notifyTaskCompletions,
   applyTheme, initThemeToggle, applyUiTheme,
   currentUiTheme, reconcilePendingUiTheme, trapLayerFocus,
-  openLayer, closeLayer, activeLayer,
+  activeLayer,
   currentMutationEpoch, taskNotificationsEnabled, toggleTaskNotifications,
   localServiceUrl, platformPresentation, shortcutLabel,
   hasCapability, currentPlatform, bootstrapControlSession } from './js/core.js';
@@ -35,7 +37,6 @@ const viewTitle = $('#viewTitle');
 const viewOverline = $('#viewOverline');
 const viewSub = $('#viewSub');
 const sideStats = $('#sideStats');
-const cmdkTrigger = $('#cmdkTrigger');
 const restartConsoleBtn = $('#restartConsoleBtn');
 const restartConsoleIcon = $('#restartConsoleIcon');
 const restartConsoleLabel = $('#restartConsoleLabel');
@@ -539,11 +540,6 @@ stopConsoleBtn.addEventListener('click', () => {
 /* ============================================================
    命令面板
    ============================================================ */
-const paletteMask = $('#paletteMask'), paletteInput = $('#paletteInput');
-const paletteList = $('#paletteList');
-let paletteSel = 0;
-let paletteItems = [];
-
 function appPortHint(app) {
   const configured = configuredPort(app);
   const actual = actualPorts(app);
@@ -682,113 +678,18 @@ function paletteActions() {
   return items;
 }
 
-function paletteFiltered() {
-  const q = paletteInput.value.trim().toLowerCase();
-  if (!q) return paletteItems;
-  return paletteItems.filter(it => (it.title + ' ' + (it.hint || '')).toLowerCase().includes(q));
-}
-
-function renderPalette() {
-  const items = paletteFiltered();
-  paletteSel = Math.max(0, Math.min(paletteSel, items.length - 1));
-  paletteList.replaceChildren();
-  if (!items.length) {
-    const empty = el('div', 'palette-empty');
-    empty.textContent = '没有匹配的结果';
-    paletteList.appendChild(empty);
-    paletteInput.removeAttribute('aria-activedescendant');
-    return;
-  }
-  items.forEach((it, i) => {
-    const row = el('button', 'pi' + (i === paletteSel ? ' sel' : ''));
-    row.type = 'button';
-    /* 焦点停留在 combobox，由 aria-activedescendant 表示当前选项。 */
-    row.tabIndex = -1;
-    row.setAttribute('role', 'option');
-    row.id = 'palette-option-' + i;
-    row.setAttribute('aria-selected', String(i === paletteSel));
-    row.appendChild(el('span', 'pi-dot' + (it.on ? ' on' : '')));
-    row.appendChild(icon(it.icon, 15));
-    const t = el('span', 'pi-title');
-    t.textContent = it.title;
-    row.appendChild(t);
-    if (it.hint) {
-      const h = el('span', 'pi-hint');
-      h.textContent = it.hint;
-      row.appendChild(h);
-    }
-    row.addEventListener('click', () => execPalette(it));
-    row.addEventListener('mousemove', () => {
-      if (paletteSel !== i) { paletteSel = i; syncPaletteSel(); }
-    });
-    it._row = row;
-    paletteList.appendChild(row);
-  });
-  const selRow = items[paletteSel] && items[paletteSel]._row;
-  if (selRow) {
-    paletteInput.setAttribute('aria-activedescendant', selRow.id);
-    selRow.scrollIntoView({ block: 'nearest' });
-  }
-}
-
-function syncPaletteSel() {
-  const items = paletteFiltered();
-  items.forEach((it, i) => {
-    if (!it._row) return;
-    const selected = i === paletteSel;
-    it._row.classList.toggle('sel', selected);
-    it._row.setAttribute('aria-selected', String(selected));
-  });
-  const selected = items[paletteSel] && items[paletteSel]._row;
-  if (selected) paletteInput.setAttribute('aria-activedescendant', selected.id);
-  else paletteInput.removeAttribute('aria-activedescendant');
-}
-
-function openPalette() {
-  paletteItems = paletteActions();
-  paletteSel = 0;
-  paletteInput.value = '';
-  renderPalette();
-  paletteInput.setAttribute('aria-expanded', 'true');
-  openLayer(paletteMask, paletteInput);
-}
-function closePalette() {
-  paletteInput.setAttribute('aria-expanded', 'false');
-  paletteInput.removeAttribute('aria-activedescendant');
-  closeLayer(paletteMask);
-}
-function execPalette(it) {
-  closePalette();
-  Promise.resolve(it.run()).catch(e => toast('操作失败：' + e.message));
-}
-
-cmdkTrigger.addEventListener('click', openPalette);
-paletteInput.addEventListener('input', () => { paletteSel = 0; renderPalette(); });
-paletteInput.addEventListener('keydown', e => {
-  const items = paletteFiltered();
-  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-    e.preventDefault();
-    if (!items.length) return;
-    paletteSel = (paletteSel + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
-    syncPaletteSel();
-    const row = items[paletteSel] && items[paletteSel]._row;
-    if (row) row.scrollIntoView({ block: 'nearest' });
-  } else if (e.key === 'Enter') {
-    e.preventDefault();
-    const it = items[paletteSel];
-    if (it) execPalette(it);
-  }
+const { openPalette, closePalette } = createPalette(paletteActions, selected => {
+  const row = el('button', 'pi' + (selected ? ' sel' : ''));
+  row.type = 'button';
+  /* 焦点停留在 combobox，由 aria-activedescendant 表示当前选项。 */
+  row.tabIndex = -1;
+  return row;
 });
-paletteMask.addEventListener('mousedown', e => { if (e.target === paletteMask) closePalette(); });
-
-/* 使用平台对应的修饰键呼出命令面板。 */
-document.addEventListener('keydown', e => {
-  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
-    e.preventDefault();
-    if (paletteMask.classList.contains('open')) closePalette();
-    else if (!activeLayer()) openPalette();
-  }
+registerRuntimeHandlers({
+  poll: window.__poll, streamLive, commitMutation: window.__commitMutation, openPalette,
 });
+window.__openPalette = openCommandPalette;
+
 /* 使用平台对应的修饰键呼出日志中心。 */
 document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
@@ -797,7 +698,6 @@ document.addEventListener('keydown', e => {
     else if (!activeLayer()) openLogsCenter();
   }
 });
-window.__openPalette = openPalette;   // hero 卡等跨模块入口
 
 /* Esc 逐层关闭浮层 */
 document.addEventListener('keydown', e => {
@@ -811,7 +711,7 @@ document.addEventListener('keydown', e => {
     else if ($('#portDiagMask').classList.contains('open')) closePortDiagnostic();
     else if ($('#appDiagMask').classList.contains('open')) closeAppDiagnosis();
     else if ($('#appModalMask').classList.contains('open')) closeAppModal();
-    else if (paletteMask.classList.contains('open')) closePalette();
+    else if ($('#paletteMask').classList.contains('open')) closePalette();
     else if ($('#logDrawer').classList.contains('open')) closeLogs();
   }
 });

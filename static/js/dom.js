@@ -14,9 +14,29 @@ export function setText(node, txt) {
 }
 /* 直接比对 DOM，按钮在异步操作和快照之间也可能被修改。 */
 export function setAttr(node, name, value) {
+  if (value == null) {
+    if (node.getAttribute(name) != null) node.removeAttribute(name);
+    return;
+  }
   const text = String(value);
   if (node.getAttribute(name) !== text) node.setAttribute(name, text);
 }
+/* CSSOM 可能将高精度百分比舍入，分别记住请求值与浏览器序列化值。 */
+const styles = new WeakMap();
+export function setStyleProp(node, name, value) {
+  const text = String(value);
+  const current = node.style[name];
+  const previous = styles.get(node);
+  if (current === text || (previous?.name === name && previous.text === text
+    && previous.serialized === current)) return;
+  node.style[name] = text;
+  styles.set(node, { name, text, serialized: node.style[name] });
+}
+
+export function toggleClass(node, name, enabled) {
+  if (node.classList.contains(name) !== !!enabled) node.classList.toggle(name, !!enabled);
+}
+
 export function setHidden(node, hidden) {
   if (node.hidden !== !!hidden) node.hidden = !!hidden;
 }

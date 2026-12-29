@@ -165,8 +165,8 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
         self.assertIn("border: 1px solid var(--line-2)", overview)
 
         grid = theme_block(ops, ".app-grid")
-        self.assertIn("gap: 1px", grid)
-        self.assertIn("border: 1px solid var(--line-2)", grid)
+        self.assertIn("gap: 12px", grid)
+        self.assertIn("border: 1px solid var(--line-mid)", theme_block(ops, ".app-card"))
 
         empty_grid_action = theme_block(
             ops,
@@ -188,8 +188,8 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
         self.assertIn("pointer-events: none", texture)
 
         telemetry = theme_block(base, ".side-stack")
-        self.assertIn("gap: 1px", telemetry)
-        self.assertIn("border: 1px solid var(--line-2)", telemetry)
+        self.assertIn("gap: 12px", telemetry)
+        self.assertIn("border: 1px solid var(--line)", theme_block(base, ".widget"))
 
     def test_tactical_editorial_motion_omits_sweeping_light_effects(self):
         ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
@@ -229,6 +229,210 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
             r"\.status-dot\.running::after\s*"
             r"\{[^}]*display:\s*none;",
         )
+
+    def test_bento_kpi_spans_are_scoped_to_wide_desktop_breakpoint(self):
+        ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
+        match = re.search(
+            r"@media \(min-width: 1081px\)\s*\{(?P<body>.*?)\n\}",
+            ops,
+            flags=re.S,
+        )
+        self.assertIsNotNone(match, "Missing @media (min-width: 1081px) Bento block")
+        bento = match.group("body")
+        self.assertIn("grid-template-columns: repeat(12, minmax(0, 1fr))", bento)
+        self.assertIn("#lpOvRow > .ov:nth-child(1)", bento)
+        self.assertIn("#view-services .ov-row > .ov:nth-child(3)", bento)
+        outside = ops[:match.start()] + ops[match.end():]
+        self.assertNotIn("grid-column: span", outside)
+
+    def test_tactical_motion_avoids_clip_path_and_kpi_flash_color_repaints(self):
+        ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
+        base = (ROOT / "static/base.css").read_text(encoding="utf-8")
+
+        kpi_flash = re.search(r"@keyframes kpi-flash\s*\{(?P<body>.*?)\n\}", ops, flags=re.S)
+        self.assertIsNotNone(kpi_flash)
+        self.assertNotIn("color:", kpi_flash.group("body"))
+
+        for name in ("view-in", "view-out", "signal-enter", "signal-exit"):
+            kf = re.search(rf"@keyframes {name}\s*\{{(?P<body>.*?)\n\}}", ops, flags=re.S)
+            self.assertIsNotNone(kf, f"Missing @keyframes {name}")
+            self.assertNotIn("clip-path", kf.group("body"))
+
+        self.assertNotIn(".view.active .panel", ops)
+        self.assertNotIn(".side-stack .widget", base)
+
+    def test_dark_destructive_hover_controls_use_on_accent_contrast(self):
+        ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
+        ops_light = theme_token_block(ops, "light")
+        ops_dark = theme_token_block(ops, "dark")
+
+        self.assertIn("color: var(--on-accent)", theme_block(ops, ".st-port.diagnostic:hover"))
+        self.assertIn("color: var(--on-accent)", theme_block(ops, ".chip button:hover"))
+        self.assertGreaterEqual(
+            contrast_ratio(css_variable(ops_dark, "on-accent"), css_variable(ops_dark, "red")),
+            4.5,
+        )
+        self.assertGreaterEqual(
+            contrast_ratio(css_variable(ops_light, "on-accent"), css_variable(ops_light, "red")),
+            4.5,
+        )
+
+    def test_forced_colors_switch_and_mobile_vh_right_flex_guards_exist(self):
+        ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
+        base = (ROOT / "static/base.css").read_text(encoding="utf-8")
+
+        switch_idx = base.index(".switch.on i")
+        forced_idx = base.rindex("@media (forced-colors: active)")
+        self.assertGreater(forced_idx, switch_idx)
+        forced = base[forced_idx:]
+        for selector in (".switch {", ".switch i {", ".switch.on {", ".switch.on i {"):
+            self.assertIn(selector, forced)
+
+        self.assertRegex(
+            ops,
+            r"(?s)@media \(max-width: 900px\)\s*\{.*?"
+            r"\.vh-right\s*\{[^}]*flex:\s*0 0 auto;[^}]*padding-top:\s*0;",
+        )
+
+    def test_round1_tactical_refinements_preserve_invariants(self):
+        ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
+        base = (ROOT / "static/base.css").read_text(encoding="utf-8")
+
+        spark = theme_block(base, ".spark")
+        self.assertIn("width: calc(100% - 74px)", spark)
+        self.assertIn("display: block", spark)
+        self.assertIn("border-bottom: 1px dashed", spark)
+        spark_line = theme_block(base, ".spark polyline")
+        self.assertIn("stroke-width: 1.65", spark_line)
+        self.assertIn("vector-effect: non-scaling-stroke", spark_line)
+
+        body_act = theme_block(ops, ".tbl-body .c-act")
+        self.assertIn("opacity: 1", body_act)
+        self.assertIn("color: var(--ink-4)", theme_block(ops, ".tbl-body .c-act .ibtn"))
+        for state in (":hover", ":focus-within", ".expanded"):
+            self.assertIn(f".tbl-body .tr{state} .c-act .ibtn", ops)
+        self.assertIn("color: var(--ink)", theme_block(ops, ".tbl-body .tr.expanded .c-act .ibtn"))
+        self.assertIn("color: var(--red)", theme_block(ops, ".c-act .ibtn.danger:hover"))
+        focus = theme_block(ops, "[tabindex]:focus-visible")
+        self.assertIn("outline: 2px solid var(--accent)", focus)
+        self.assertIn("outline-offset: 2px", focus)
+
+        self.assertNotIn(".ov-row::after", ops)
+        for idx in range(1, 7):
+            self.assertIn(f"#lpOvRow > .ov:nth-child({idx})::after", ops)
+            self.assertIn(f"#view-services .ov-row > .ov:nth-child({idx})::after", ops)
+            self.assertIn(f"content: '{idx:02d}'", ops)
+        self.assertIn("#lpOvRow > .ov:hover::after", ops)
+        self.assertIn("#view-services .ov-row > .ov:hover::after", ops)
+
+        self.assertIn("padding-top: 34px", theme_block(base, ".side-widgets"))
+        self.assertIn("width: 2px; height: 10px", theme_block(base, ".widget-head h3::before"))
+        self.assertIn("background: var(--amber)", theme_block(base, ".widget.tips .widget-head h3::before"))
+        self.assertIn(
+            "background: var(--red)",
+            theme_block(base, '.widget[aria-labelledby="feedTitleS"] .widget-head h3::before'),
+        )
+        self.assertIn("background: var(--cyan, var(--accent))", theme_block(base, ".t5-bar > i"))
+        self.assertIn("background: var(--purple, var(--accent))", base)
+        self.assertIn("background: var(--cyan, var(--accent))", theme_block(base, ".ld-bar > i"))
+
+        self.assertIn("content: '› '", theme_block(ops, ".app-cmd::before"))
+        self.assertIn("linear-gradient(135deg", theme_block(ops, ".app-card.running"))
+        self.assertIn("linear-gradient(135deg", theme_block(ops, ".app-card.has-error"))
+        self.assertIn("border: 1px dashed var(--line-mid)", theme_block(ops, ".add-card"))
+
+        rail_active = theme_block(base, ".rail-btn.active")
+        self.assertIn("border-color: transparent", rail_active)
+        self.assertIn("color-mix(in srgb, var(--accent) 8%, transparent)", rail_active)
+        self.assertIn("box-shadow: inset 2px 0 0 var(--accent)", ops)
+
+        for name, css in (("ops.css", ops), ("base.css", base)):
+            for match in re.finditer(r"font-size:\s*([0-9.]+)px", css):
+                with self.subTest(stylesheet=name, size=match.group(0)):
+                    self.assertGreaterEqual(float(match.group(1)), 10.0)
+
+    def test_round2_tactical_craftsmanship_guards(self):
+        ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
+        base = (ROOT / "static/base.css").read_text(encoding="utf-8")
+
+        t5_bar = theme_block(base, ".t5-bar")
+        self.assertIn("height: 4px", t5_bar)
+        self.assertIn("background: var(--card-2)", t5_bar)
+        self.assertIn("border: 1px solid var(--line)", t5_bar)
+        ld_bar = theme_block(base, ".ld-bar")
+        self.assertIn("height: 4px", ld_bar)
+        self.assertIn("background: var(--card-2)", ld_bar)
+        self.assertIn(
+            '.t5-bar > i[style*="width"]:not([style*="width: 0%"]):not([style*="width:0%"])',
+            base,
+        )
+        self.assertIn(
+            '.ld-bar > i[style*="width"]:not([style*="width: 0%"]):not([style*="width:0%"])',
+            base,
+        )
+        self.assertIn("min-width: 3px", base)
+
+        side_stats = theme_block(ops, ".side-stats")
+        for decl in (
+            "height: 28px",
+            "display: inline-flex",
+            "background: var(--surface-panel)",
+            "border: 1px solid var(--line)",
+            "border-radius: var(--control-radius)",
+        ):
+            self.assertIn(decl, side_stats)
+
+        cpu_slot = re.search(
+            r"#view-services \.ov-row > \.ov:nth-child\(3\)\s*\{(?P<body>[^}]*color-mix[^}]+)\}",
+            ops,
+        )
+        mem_slot = re.search(
+            r"#view-services \.ov-row > \.ov:nth-child\(4\)\s*\{(?P<body>[^}]*color-mix[^}]+)\}",
+            ops,
+        )
+        self.assertIsNotNone(cpu_slot)
+        self.assertIsNotNone(mem_slot)
+        self.assertIn(
+            "background: color-mix(in srgb, var(--cyan) 2.5%, var(--card))",
+            cpu_slot.group("body"),
+        )
+        self.assertIn(
+            "background: color-mix(in srgb, var(--purple) 2.5%, var(--card))",
+            mem_slot.group("body"),
+        )
+        self.assertIn("opacity: 0.45", ops)
+        self.assertIn("opacity: 0.95", ops)
+
+        self.assertIn("align-items: center", theme_block(ops, ".app-head"))
+        app_name = theme_block(ops, ".app-name")
+        self.assertIn("font-size: 14.5px", app_name)
+        self.assertIn("letter-spacing: -0.015em", app_name)
+        self.assertIn("color: var(--on-accent)", theme_block(ops, ".st-port.diagnostic:hover"))
+
+        self.assertIn("background: var(--surface-panel)", theme_block(ops, ".cmdk-trigger"))
+        cmdk_kbd = theme_block(ops, ".cmdk-trigger kbd")
+        self.assertIn("box-shadow: inset 0 -1px 0 var(--line-2)", cmdk_kbd)
+        self.assertIn("background: var(--card)", cmdk_kbd)
+        self.assertIn("border-bottom: 1px solid var(--line-2)", theme_block(ops, ".tr.th"))
+        zebra_idx = ops.index(".tbl-body .tr:nth-child(even)")
+        hover_idx = ops.index(".tbl-body .tr:hover,")
+        self.assertLess(zebra_idx, hover_idx)
+
+        self.assertIn("box-shadow: inset 2px 0 0 var(--accent)", theme_block(ops, ".pi.sel"))
+        self.assertIn("border-bottom-color: var(--accent)", theme_block(ops, ".palette-input-row:focus-within"))
+        log_pre = theme_block(ops, "#logPre")
+        self.assertIn("font-size: 12px", log_pre)
+        self.assertIn("line-height: 1.68", log_pre)
+        self.assertIn("color: var(--ink)", log_pre)
+
+    def test_lock_icon_svg_has_lucide_isc_license_and_is_bundled(self):
+        lock_bytes = (ROOT / "static/icons/lock.svg").read_bytes()
+        icons_bytes = (ROOT / "static/icons.js").read_bytes()
+        self.assertNotIn(b"\r\n", lock_bytes)
+        self.assertNotIn(b"\r\n", icons_bytes)
+        lock_svg = lock_bytes.decode("utf-8")
+        self.assertIn("<!-- @license lucide-static v0.544.0 - ISC -->", lock_svg)
+        self.assertIn('"lock": "<svg ', icons_bytes.decode("utf-8"))
 
     def test_focus_indicators_avoid_hard_double_rings(self):
         base = (ROOT / "static/base.css").read_text(encoding="utf-8")
@@ -830,6 +1034,70 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
         self.assertNotIn("animation:", spark_line)
         self.assertNotIn("@keyframes telemetry-dash", ops)
 
+    def test_service_table_actions_wrap_within_desktop_tracks_and_fallback_tones(self):
+        ops = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
+        base = (ROOT / "static/base.css").read_text(encoding="utf-8")
+
+        for stylesheet in (ops, base):
+            actions_match = re.search(
+                r"(?m)^\.c-act\s*\{(?P<body>[^}]+)\}",
+                stylesheet,
+            )
+            self.assertIsNotNone(actions_match)
+            actions = actions_match.group("body")
+            self.assertIn("flex-wrap: wrap", actions)
+            self.assertIn("row-gap: 4px", actions)
+            self.assertIn("min-width: 0", actions)
+            body_row_match = re.search(
+                r"(?m)^\.tbl-body \.tr\s*\{(?P<body>[^}]+)\}",
+                stylesheet,
+            )
+            self.assertIsNotNone(body_row_match)
+            self.assertIn("padding-block: 6px", body_row_match.group("body"))
+
+        ops_row = theme_block(ops, ".tr")
+        self.assertIn("min-height: 50px", ops_row)
+        self.assertNotRegex(ops_row, r"(?<!min-)height:")
+
+        track_matches = re.findall(
+            r"\.tbl:not\(\.tbl-watch\) \.tr\s*\{\s*grid-template-columns:\s*([^;]+);",
+            base,
+        )
+        self.assertEqual(len(track_matches), 3)
+
+        def parse_min_px(track_list):
+            tokens = re.findall(r"minmax\((\d+)px,[^)]+\)|(\d+)px", track_list)
+            return [int(a or b) for a, b in tokens]
+
+        tier_mins = [parse_min_px(tracks) for tracks in track_matches]
+        for mins in tier_mins:
+            self.assertGreaterEqual(mins[-1], 152)
+
+        def min_table_width(mins):
+            return sum(mins) + 10 * (len(mins) - 1) + 32 + 2
+
+        viewport_checks = [
+            (1440, tier_mins[0], 76, 56, 352),
+            (1401, tier_mins[0], 76, 56, 352),
+            (1366, tier_mins[1], 76, 56, 0),
+            (1281, tier_mins[1], 76, 56, 0),
+            (1080, tier_mins[2], 76, 56, 0),
+            (901, tier_mins[2], 76, 56, 0),
+            (861, tier_mins[2], 0, 36, 0),
+        ]
+        for vw, mins, rail, pad_x, side in viewport_checks:
+            available = vw - rail - pad_x - side - 10
+            self.assertLessEqual(
+                min_table_width(mins),
+                available,
+                f"Service table overflows at {vw}px: min={min_table_width(mins)} > avail={available}",
+            )
+
+        self.assertIn("var(--cyan, var(--accent))", base)
+        self.assertIn("var(--purple, var(--accent))", base)
+        self.assertNotIn("var(--cyan)", base)
+        self.assertNotIn("var(--purple)", base)
+
     def test_launchpad_cards_have_keyboard_sorting_contract(self):
         html = (ROOT / "static/index.html").read_text(encoding="utf-8")
         source = (ROOT / "static/js/launchpad.js").read_text(encoding="utf-8")
@@ -1228,7 +1496,6 @@ globalThis.window = {
   matchMedia: () => ({ matches: false, addEventListener() {} }),
   location: { hash: "", pathname: "/", search: "", href: "http://127.0.0.1/" },
   LUCIDE: {},
-  __commitMutation: () => {},
   __poll: async () => true,
   __streamLive: () => false,
 };
@@ -1253,7 +1520,7 @@ globalThis.requestAnimationFrame = cb => setTimeout(cb, 0);
 
 let fetchHandler = async () => ({ status: 200, ok: true, headers: new Headers({ "content-type": "application/json" }), json: async () => ({ ok: true }) });
 globalThis.fetch = async (url, opt = {}) => {
-  const parsedBody = opt.body ? JSON.parse(opt.body) : null;
+  const parsedBody = opt.body instanceof Blob ? opt.body : opt.body ? JSON.parse(opt.body) : null;
   return fetchHandler(url, opt.method || "GET", parsedBody);
 };
 function jsonResp(obj, status = 200) {
@@ -1773,6 +2040,38 @@ const toastEl = elementsById.get("toast");
   assert.deepEqual(putCalls[0].body.commandSpec, spec);
   assert.equal(appSave.disabled, false);
   assert.equal(kindButtons.task.disabled, false);
+}
+
+// A late save must upload A’s file without touching the new editor.
+{
+  const pending = deferred(), uploads = [];
+  const card = id => ({ id, name: id, kind: "service", command: "demo", running: true });
+  const file = elementsById.get("iconFile");
+  const choose = id => {
+    overlays.openAppModal(card(id));
+    file.files = [new Blob([id], { type: "image/png" })];
+    file.dispatch("change");
+    return file.files[0];
+  };
+  fetchHandler = async (url, method, body) => {
+    if (method === "PUT") return url === "/api/apps/A" ? pending.promise : jsonResp(card("B"));
+    uploads.push([url, body]);
+    return jsonResp({ ok: true });
+  };
+  const a = choose("A");
+  appSave.click();
+  overlays.closeAppModal();
+  const b = choose("B");
+  pending.resolve(jsonResp(card("A")));
+  await sleep(10);
+  assert.ok(elementsById.get("appModalMask").classList.contains("open"));
+  assert.equal(fName.value, "B");
+  assert.equal(appSave.disabled, false);
+  appSave.click();
+  await sleep(10);
+  assert.deepEqual(uploads.map(([url]) => url), ["/api/apps/A/icon", "/api/apps/B/icon"]);
+  assert.equal(uploads[0][1], a);
+  assert.equal(uploads[1][1], b);
 }
 
 console.log("NODE_OVERLAYS_BEHAVIOR_OK");

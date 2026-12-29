@@ -20,7 +20,7 @@ import win32process
 import win32security
 import winerror
 
-from localops.platform.windows import WindowsPlatform
+from localops.platform.windows.acl import WindowsACL
 from localops.windows.job_object import OwnedJob, private_security_attributes
 from localops.windows.runner_protocol import (
     PIPE_BUFFER_BYTES,
@@ -569,7 +569,7 @@ class PipeServer:
         _close_handle(handle)
 
 
-def _runtime_files(platform: WindowsPlatform, app_id: str, generation_id: str):
+def _runtime_files(platform: WindowsACL, app_id: str, generation_id: str):
     paths = platform.runtime_paths()
     directory = runtime_directory(paths.runtime_dir, app_id, generation_id)
     return (
@@ -582,7 +582,7 @@ def _runtime_files(platform: WindowsPlatform, app_id: str, generation_id: str):
 
 
 def bind_windowed_runner_output(
-    platform: WindowsPlatform, log_path: str
+    platform: WindowsACL, log_path: str
 ) -> TextIO | None:
     """Keep sanitized runner startup failures visible in the private app log."""
     frozen = bool(getattr(sys, "frozen", False))
@@ -627,7 +627,7 @@ def _write_runner_error(value: str) -> None:
 def run(app_id: str, generation_id: str) -> int:
     app_id = validate_app_id(app_id)
     generation_id = validate_generation_id(generation_id)
-    platform = WindowsPlatform(os.getcwd(), __file__)
+    platform = WindowsACL(os.getcwd(), __file__)
     owner_sid = _current_sid()
     directory, request_path, token_path, receipt_path, expected_log = _runtime_files(
         platform, app_id, generation_id

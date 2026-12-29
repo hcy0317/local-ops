@@ -13,6 +13,42 @@ import { lifecyclePayload, lifecycleSnapshot, sameLifecycleGeneration,
 
 import { normalizeOpenUrl } from './ports.js';
 
+import { createFormDraftStore } from './overlays/form-state.js';
+import { openConfirm, closeConfirm } from './overlays/confirm-modal.js';
+import { createBrokerModal } from './overlays/broker-modal.js';
+import { createLogDrawer } from './overlays/log-drawer.js';
+import { requestPoll, isStreamLive, emitMutation } from './runtime-bus.js';
+
+export { openConfirm, closeConfirm };
+const brokerModal = createBrokerModal({
+  install: '/api/windows/elevation-broker/install',
+  unlock: '/api/windows/elevation-broker/unlock',
+  installNote: '管理员代理只能由冻结 Windows 包安装或升级；操作会显示一次 UAC。密码仅保存为不可逆 verifier。',
+  fieldError,
+  onUnlocked: () => typeof window.__commitMutation === 'function'
+    ? window.__commitMutation({ type: 'broker-unlocked' })
+    : emitMutation({ type: 'broker-unlocked' }),
+});
+
+export function openBrokerPassword(mode = null) {
+  brokerModal.openBrokerPassword(mode === 'install');
+}
+export const closeBrokerPassword = brokerModal.closeBrokerPassword;
+
+export const { openLogs, openConsoleLog, closeLogs, initLogDrawer } = createLogDrawer({
+  decode(j) {
+    const text = j.text || '暂无日志';
+    return { text, taskHistory: j.taskHistory };
+  },
+  async enableHistory(logAppId) {
+    const result = await act(post(
+      '/api/apps/' + logAppId + '/scheduled-history', { enabled: true }
+    ));
+    if (result && result.ok) toast('已启用 Windows 任务历史');
+    return !!result?.ok;
+  },
+});
+
 /* ---------------- DOM 引用 ---------------- */
 const appModalMask = $('#appModalMask'), appModal = $('#appModal'), appModalTitle = $('#appModalTitle');
 const fName = $('#fName'), fCmd = $('#fCmd'), fCwd = $('#fCwd'), fPort = $('#fPort');
@@ -41,129 +77,10 @@ const appCancel = $('#appCancel'), appSave = $('#appSave');
 const appStopEdit = $('#appStopEdit'), editRunningNotice = $('#editRunningNotice');
 const commandCompatibility = $('#commandCompatibility');
 
-const confirmMask = $('#confirmMask'), confirmTitle = $('#confirmTitle'), confirmBody = $('#confirmBody');
-const forceRow = $('#forceRow'), forceCheck = $('#forceCheck');
-const confirmCancel = $('#confirmCancel'), confirmOk = $('#confirmOk');
-
-const drawerMask = $('#drawerMask'), logDrawer = $('#logDrawer');
-const drawerTitle = $('#drawerTitle'), drawerClose = $('#drawerClose');
-const logBody = $('#logBody'), logPre = $('#logPre');
-const logSourceStatus = $('#logSourceStatus'), logSourceText = $('#logSourceText');
-const logTaskHistoryEnable = $('#logTaskHistoryEnable');
-
-const brokerPasswordMask = $('#brokerPasswordMask');
-const brokerPasswordTitle = $('#brokerPasswordTitle');
-const brokerPasswordNote = $('#brokerPasswordNote');
-const brokerPassword = $('#brokerPassword');
-const brokerPasswordConfirmField = $('#brokerPasswordConfirmField');
-const brokerPasswordConfirm = $('#brokerPasswordConfirm');
-const brokerPasswordCancel = $('#brokerPasswordCancel');
-const brokerPasswordSubmit = $('#brokerPasswordSubmit');
-
 const iconVer = new Map();   // appId → 图标版本号，上传/删除后刷新浏览器缓存
 setChildren(appearanceChevron, icon('chevron-down', 16));
 export function bumpIconVer(id) { iconVer.set(id, (iconVer.get(id) || 0) + 1); }
 export function getIconVer(id) { return iconVer.get(id) || 0; }
-
-/* ============================================================
-   确认模态
-   ============================================================ */
-let confirmCb = null;
-export function openConfirm({ title, bodyHtml, okText = '确认', showForce = false,
-                       tone = 'danger', onOk }) {
-  confirmTitle.textContent = title;
-  confirmBody.innerHTML = bodyHtml;
-  forceRow.hidden = !showForce;
-  forceCheck.checked = false;
-  confirmOk.textContent = okText;
-  confirmOk.classList.toggle('btn-stop', tone === 'danger');
-  confirmOk.classList.toggle('btn-accent', tone === 'primary');
-  confirmCb = onOk;
-  openLayer(confirmMask, confirmCancel);
-}
-export function closeConfirm() {
-  closeLayer(confirmMask);
-  confirmCb = null;
-}
-confirmOk.addEventListener('click', () => {
-  const cb = confirmCb;
-  const force = forceCheck.checked;
-  closeConfirm();
-  if (cb) cb(force);
-});
-confirmCancel.addEventListener('click', closeConfirm);
-confirmMask.addEventListener('mousedown', e => { if (e.target === confirmMask) closeConfirm(); });
-
-/* ============================================================
-   管理员启动代理：首次安装或当前会话解锁
-   ============================================================ */
-let brokerPasswordMode = 'unlock';
-const BROKER_INTERACTIVE_TIMEOUT_MS = 180000;
-
-export function openBrokerPassword(mode = null) {
-  const broker = (state.data && state.data.elevationBroker) || {};
-  brokerPasswordMode = mode === 'install'
-    ? 'install' : !broker.installed || !broker.verified ? 'install' : 'unlock';
-  const installing = brokerPasswordMode === 'install';
-  setText(brokerPasswordTitle, installing ? '安装管理员启动代理' : '解锁管理员启动');
-  setText(brokerPasswordNote, installing
-    ? '管理员代理只能由冻结 Windows 包安装或升级；操作会显示一次 UAC。密码仅保存为不可逆 verifier。'
-    : '密码只解锁当前 Local Ops 进程；退出后需要重新输入。');
-  brokerPasswordConfirmField.hidden = !installing;
-  brokerPassword.value = '';
-  brokerPasswordConfirm.value = '';
-  setText(brokerPasswordSubmit, installing ? '安装并解锁' : '解锁');
-  openLayer(brokerPasswordMask, brokerPassword);
-}
-
-export function closeBrokerPassword() {
-  brokerPassword.value = '';
-  brokerPasswordConfirm.value = '';
-  closeLayer(brokerPasswordMask);
-}
-
-async function submitBrokerPassword() {
-  const password = brokerPassword.value;
-  if (password.length < 8) return fieldError(brokerPassword, '密码至少需要 8 个字符');
-  if (brokerPasswordMode === 'install' && password !== brokerPasswordConfirm.value) {
-    return fieldError(brokerPasswordConfirm, '两次输入的密码不一致');
-  }
-  brokerPasswordSubmit.disabled = true;
-  try {
-    const endpoint = brokerPasswordMode === 'install'
-      ? '/api/windows/elevation-broker/install'
-      : '/api/windows/elevation-broker/unlock';
-    let result;
-    try {
-      result = await post(
-        endpoint, { password },
-        brokerPasswordMode === 'install' ? BROKER_INTERACTIVE_TIMEOUT_MS : undefined,
-      );
-    } catch (error) {
-      await act(Promise.reject(error));
-      return;
-    }
-    result = await act(result);
-    if (!result || result.ok === false) return;
-    if (brokerPasswordMode === 'install') {
-      const unlocked = await act(post(
-        '/api/windows/elevation-broker/unlock', { password },
-      ));
-      if (!unlocked || unlocked.ok === false) return;
-    }
-    closeBrokerPassword();
-    window.__commitMutation({ type: 'broker-unlocked' });
-    toast('当前 Local Ops 会话已解锁管理员启动');
-  } finally {
-    brokerPasswordSubmit.disabled = false;
-  }
-}
-
-brokerPasswordCancel.addEventListener('click', closeBrokerPassword);
-brokerPasswordSubmit.addEventListener('click', submitBrokerPassword);
-brokerPasswordMask.addEventListener('mousedown', e => {
-  if (e.target === brokerPasswordMask) closeBrokerPassword();
-});
 
 /* ---------------- 结束进程确认 ---------------- */
 export function confirmKill(svc) {
@@ -189,11 +106,11 @@ export function confirmKill(svc) {
 }
 
 export async function refreshLifecycleState(result, { preferStream = false } = {}) {
-  if (preferStream && window.__streamLive && window.__streamLive()) {
+  if (preferStream && isStreamLive()) {
     /* 成功的写操作会让服务端强制下发权威快照，无需再拉一次全量状态。 */
     return true;
   }
-  const stateIsFresh = window.__poll ? await window.__poll() === true : false;
+  const stateIsFresh = await requestPoll() === true;
   if (isGenerationMismatch(result)) {
     toast('应用状态已变化，本次操作未执行；已刷新最新状态');
   }
@@ -251,24 +168,16 @@ export function offerForceStopAfterTimeout(
 /* ============================================================
    添加 / 编辑应用模态（图标库 + 上传）
    ============================================================ */
-let editingAppId = null;
-let editingAppOriginal = null;
-let appSaving = false;
-let pendingIcon = null;      // { blob, type, url }
-let selectedGlyph = null;    // 选中的 Lucide 图标名
-let removeStoredIcon = false; // 仅在保存成功后删除，取消编辑不触碰后端
-let pendingAttach = null;     // 从服务监控添加时待认领的来源进程信息
-let detectingProject = false; // 认领流程必须等项目命令识别完成后再允许保存
-let selectedCommandSpec = null;
-let selectedCompatibility = null;
+const draft = createFormDraftStore();
+let editorEpoch = 0;
+
+/* 编辑器的解析调度状态：请求失效序号和定时器跨草稿延续。 */
 let commandSpecSource = null; // 'stored' | 'picker' | 'detect' | 'parsed' | null
 let commandParseSeq = 0;
 let commandParseTimer = null;
-let commandParseMode = null;  // 'text' | 'context' | null
 let commandSpecDirty = false;
 let contextValidationDirty = false;
-let scheduledTaskRows = [];
-let dockerResourceRows = [];
+let modalKind = 'service';
 
 function selectedScheduledTaskPath() {
   const value = fScheduledTaskPath.value.trim();
@@ -288,7 +197,7 @@ function dockerResourceKey(resource) {
 
 function selectedDockerResource() {
   const key = fDockerResource.value;
-  const row = dockerResourceRows.find(item => item.key === key);
+  const row = draft.dockerResourceRows.find(item => item.key === key);
   return row ? row.resource : null;
 }
 
@@ -311,7 +220,7 @@ function renderScheduledTaskOptions(selectedPath) {
   local.value = '';
   local.textContent = '不关联计划任务（使用本地命令）';
   fScheduledTaskPath.appendChild(local);
-  for (const task of scheduledTaskRows) {
+  for (const task of draft.scheduledTaskRows) {
     const option = document.createElement('option');
     option.value = task.path || '';
     const state = task.state === 'running' ? '运行中'
@@ -321,7 +230,7 @@ function renderScheduledTaskOptions(selectedPath) {
     option.textContent = (task.path || task.name || '未命名任务') + ' · ' + state;
     fScheduledTaskPath.appendChild(option);
   }
-  if (selected && !scheduledTaskRows.some(task => task.path === selected)) {
+  if (selected && !draft.scheduledTaskRows.some(task => task.path === selected)) {
     const missing = document.createElement('option');
     missing.value = selected;
     missing.textContent = selected + ' · 当前未找到';
@@ -351,7 +260,7 @@ function syncScheduledTaskMode({ inferKind = false } = {}) {
     fCmd.value = scheduledTaskCommand(path);
     resetCommandParse();
     setStructuredCommand(null, { status: 'ready', reasons: [] });
-    const row = scheduledTaskRows.find(task => task.path === path);
+    const row = draft.scheduledTaskRows.find(task => task.path === path);
     if (!fName.value.trim() && row) fName.value = row.name || row.path || '';
     if (inferKind && row && row.state === 'running') setModalKind('service');
   } else if (docker) {
@@ -361,7 +270,7 @@ function syncScheduledTaskMode({ inferKind = false } = {}) {
     fCmd.value = dockerResourceCommand(docker);
     resetCommandParse();
     setStructuredCommand(null, { status: 'ready', reasons: [] });
-    const row = dockerResourceRows.find(item => item.key === dockerResourceKey(docker));
+    const row = draft.dockerResourceRows.find(item => item.key === dockerResourceKey(docker));
     if (!fName.value.trim() && row) {
       fName.value = row.label.split(' · ')[1] || row.label;
     }
@@ -392,7 +301,7 @@ async function loadScheduledTasks(selectedPath = selectedScheduledTaskPath()) {
     if (!response.ok || !result || result.ok === false) {
       throw new Error((result && result.error) || '计划任务列表读取失败');
     }
-    scheduledTaskRows = Array.isArray(result.tasks) ? result.tasks : [];
+    draft.scheduledTaskRows = Array.isArray(result.tasks) ? result.tasks : [];
     renderScheduledTaskOptions(selectedPath);
     syncScheduledTaskMode();
   } catch (error) {
@@ -421,13 +330,13 @@ function renderDockerResourceOptions(selectedResource) {
   local.value = '';
   local.textContent = '不关联 Docker 资源（使用本地命令）';
   fDockerResource.appendChild(local);
-  if (selectedResource && !dockerResourceRows.some(row => row.key === selected)) {
-    dockerResourceRows.push({
+  if (selectedResource && !draft.dockerResourceRows.some(row => row.key === selected)) {
+    draft.dockerResourceRows.push({
       key: selected, resource: selectedResource,
       label: selected + ' · 当前未发现',
     });
   }
-  for (const row of dockerResourceRows) {
+  for (const row of draft.dockerResourceRows) {
     const option = document.createElement('option');
     option.value = row.key;
     option.textContent = row.label;
@@ -462,7 +371,7 @@ async function loadDockerResources(selectedResource = selectedDockerResource()) 
       label: '容器 · ' + (container.name || container.id.slice(0, 12)) +
         ' · ' + (container.running ? '运行中' : container.state || '已停止'),
     }));
-    dockerResourceRows = [...projects, ...containers];
+    draft.dockerResourceRows = [...projects, ...containers];
     renderDockerResourceOptions(selectedResource);
     syncScheduledTaskMode();
   } catch (error) {
@@ -481,8 +390,8 @@ function compatibilityStatus(value) {
 }
 
 function renderCommandCompatibility() {
-  const status = compatibilityStatus(selectedCompatibility)
-    || (selectedCommandSpec && selectedCommandSpec.needsReview ? 'needs_review' : null);
+  const status = compatibilityStatus(draft.selectedCompatibility)
+    || (draft.selectedCommandSpec && draft.selectedCommandSpec.needsReview ? 'needs_review' : null);
   commandCompatibility.classList.toggle('needs-review', status === 'needs_review');
   commandCompatibility.classList.toggle('blocked', status === 'blocked');
   if (!status) {
@@ -493,18 +402,18 @@ function renderCommandCompatibility() {
   const label = status === 'ready' ? '可用于当前平台'
     : status === 'needs_review' ? '保存后仍需人工复核，当前平台不会执行'
       : '当前命令或路径不可用';
-  const reasons = selectedCompatibility && Array.isArray(selectedCompatibility.reasons)
-    ? selectedCompatibility.reasons.map(reason => reason && reason.message).filter(Boolean)
+  const reasons = draft.selectedCompatibility && Array.isArray(draft.selectedCompatibility.reasons)
+    ? draft.selectedCompatibility.reasons.map(reason => reason && reason.message).filter(Boolean)
     : [];
   commandCompatibility.textContent = label + (reasons.length ? '：' + reasons.join('；') : '');
   commandCompatibility.hidden = false;
 }
 
 function setStructuredCommand(commandSpec, compatibility, source = undefined) {
-  selectedCommandSpec = commandSpec && typeof commandSpec === 'object' ? commandSpec : null;
-  selectedCompatibility = compatibility && typeof compatibility === 'object'
+  draft.selectedCommandSpec = commandSpec && typeof commandSpec === 'object' ? commandSpec : null;
+  draft.selectedCompatibility = compatibility && typeof compatibility === 'object'
     ? compatibility : null;
-  if (!selectedCommandSpec) {
+  if (!draft.selectedCommandSpec) {
     commandSpecSource = null;
     contextValidationDirty = false;
   } else if (source !== undefined) {
@@ -514,7 +423,7 @@ function setStructuredCommand(commandSpec, compatibility, source = undefined) {
 }
 
 function invalidateCommandCompatibility() {
-  selectedCompatibility = null;
+  draft.selectedCompatibility = null;
   renderCommandCompatibility();
 }
 
@@ -522,7 +431,7 @@ function cancelPendingCommandParse() {
   commandParseSeq += 1;
   clearTimeout(commandParseTimer);
   commandParseTimer = null;
-  commandParseMode = null;
+  draft.commandParseMode = null;
 }
 
 function resetCommandParse() {
@@ -537,7 +446,7 @@ function isElevatedTaskMode() {
 
 function hasTrustedElevatedTaskSource() {
   return commandSpecSource === 'picker'
-    || (commandSpecSource === 'stored' && !!(editingAppOriginal && editingAppOriginal.elevated));
+    || (commandSpecSource === 'stored' && !!(draft.editingAppOriginal && draft.editingAppOriginal.elevated));
 }
 
 function shouldParseTextCommand() {
@@ -551,14 +460,14 @@ function canPreflightCommandSpec() {
   return modalKind !== 'program'
     && !externalResourceMode()
     && !commandSpecDirty
-    && !!selectedCommandSpec
-    && selectedCommandSpec.mode !== 'legacy-posix';
+    && !!draft.selectedCommandSpec
+    && draft.selectedCommandSpec.mode !== 'legacy-posix';
 }
 
 async function parseCurrentCommand({ silent = true, mode = 'text' } = {}) {
   clearTimeout(commandParseTimer);
   commandParseTimer = null;
-  commandParseMode = null;
+  draft.commandParseMode = null;
   const isContextMode = mode === 'context';
   if (isContextMode) {
     if (!canPreflightCommandSpec()) return null;
@@ -571,7 +480,7 @@ async function parseCurrentCommand({ silent = true, mode = 'text' } = {}) {
   const cwd = fCwd.value.trim() || null;
   const kind = modalKind;
   const elevated = modalKind === 'task' && fElevated.checked && !externalResourceMode();
-  const requestSpec = isContextMode ? selectedCommandSpec : null;
+  const requestSpec = isContextMode ? draft.selectedCommandSpec : null;
   const payload = isContextMode
     ? { commandSpec: requestSpec, cwd, kind, elevated }
     : { command, cwd, kind, elevated };
@@ -583,7 +492,7 @@ async function parseCurrentCommand({ silent = true, mode = 'text' } = {}) {
         || (modalKind === 'task' && fElevated.checked && !externalResourceMode()) !== elevated) {
       return null;
     }
-    if (isContextMode && (commandSpecDirty || selectedCommandSpec !== requestSpec)) {
+    if (isContextMode && (commandSpecDirty || draft.selectedCommandSpec !== requestSpec)) {
       return null;
     }
     if (!result || result.ok === false) {
@@ -598,7 +507,7 @@ async function parseCurrentCommand({ silent = true, mode = 'text' } = {}) {
         if (!silent) toast('命令兼容性预检结果无效');
         return null;
       }
-      selectedCompatibility = compatibility;
+      draft.selectedCompatibility = compatibility;
       renderCommandCompatibility();
       contextValidationDirty = false;
     } else {
@@ -620,12 +529,12 @@ function scheduleCommandParse(delayMs = 220, mode = 'text') {
   clearTimeout(commandParseTimer);
   commandParseTimer = null;
   commandParseSeq += 1;
-  commandParseMode = mode;
+  draft.commandParseMode = mode;
   if (mode === 'context') contextValidationDirty = true;
   commandParseTimer = setTimeout(() => {
     commandParseTimer = null;
-    const scheduledMode = commandParseMode || mode;
-    commandParseMode = null;
+    const scheduledMode = draft.commandParseMode || mode;
+    draft.commandParseMode = null;
     parseCurrentCommand({ silent: true, mode: scheduledMode });
   }, delayMs);
 }
@@ -658,12 +567,12 @@ export function buildGlyphGrid() {
     b.dataset.glyph = g;
     b.appendChild(icon(g, 17));
     b.addEventListener('click', () => {
-      const selecting = selectedGlyph !== g;
-      selectedGlyph = selecting ? g : null;
+      const selecting = draft.selectedGlyph !== g;
+      draft.selectedGlyph = selecting ? g : null;
       if (selecting) {
         clearPendingIcon();
-        const app = editingAppId ? findApp(editingAppId) : null;
-        if (app && app.icon) removeStoredIcon = true;
+        const app = draft.editingAppId ? findApp(draft.editingAppId) : null;
+        if (app && app.icon) draft.removeStoredIcon = true;
       }
       syncGlyphGrid();
       renderIconPreview();
@@ -673,32 +582,32 @@ export function buildGlyphGrid() {
 }
 function syncGlyphGrid() {
   for (const b of glyphGrid.children) {
-    const selected = b.dataset.glyph === selectedGlyph;
+    const selected = b.dataset.glyph === draft.selectedGlyph;
     b.classList.toggle('sel', selected);
     b.setAttribute('aria-pressed', String(selected));
   }
 }
 
 function clearPendingIcon() {
-  if (pendingIcon) URL.revokeObjectURL(pendingIcon.url);
-  pendingIcon = null;
+  if (draft.pendingIcon) URL.revokeObjectURL(draft.pendingIcon.url);
+  draft.pendingIcon = null;
 }
 function setPendingIcon(file) {
   clearPendingIcon();
-  selectedGlyph = null;
-  removeStoredIcon = false;
-  pendingIcon = { blob: file, type: file.type || 'image/png', url: URL.createObjectURL(file) };
+  draft.selectedGlyph = null;
+  draft.removeStoredIcon = false;
+  draft.pendingIcon = { blob: file, type: file.type || 'image/png', url: URL.createObjectURL(file) };
   syncGlyphGrid();
   renderIconPreview();
 }
 /* 预览优先级：待上传图片 > 已上传图片 > glyph > 名称首字 */
 function renderIconPreview() {
-  const app = editingAppId ? findApp(editingAppId) : null;
-  const showImg = pendingIcon || (!removeStoredIcon && app && app.icon);
-  const glyph = selectedGlyph;
+  const app = draft.editingAppId ? findApp(draft.editingAppId) : null;
+  const showImg = draft.pendingIcon || (!draft.removeStoredIcon && app && app.icon);
+  const glyph = draft.selectedGlyph;
   if (showImg) {
     const v = getIconVer(app && app.id);
-    iconPreviewImg.src = pendingIcon ? pendingIcon.url : app.icon + (v ? '?v=' + v : '');
+    iconPreviewImg.src = draft.pendingIcon ? draft.pendingIcon.url : app.icon + (v ? '?v=' + v : '');
     iconPreviewImg.hidden = false;
     iconPreviewGlyph.hidden = true;
     iconPreviewTxt.hidden = true;
@@ -714,13 +623,9 @@ function renderIconPreview() {
     const nm = fName.value.trim();
     iconPreviewTxt.textContent = nm ? [...nm][0].toUpperCase() : '?';
   }
-  btnRemoveIcon.hidden = !(pendingIcon || selectedGlyph ||
-    (!removeStoredIcon && app && (app.icon || app.glyph)));
+  btnRemoveIcon.hidden = !(draft.pendingIcon || draft.selectedGlyph ||
+    (!draft.removeStoredIcon && app && (app.icon || app.glyph)));
 }
-
-let modalKind = 'service';
-let detectRequestSeq = 0;
-let detectedPortValue = null;
 
 function readPortValue() {
   const raw = fPort.value.trim();
@@ -731,11 +636,11 @@ function readPortValue() {
 }
 
 function resetDetection(clearAutoPort = false) {
-  detectRequestSeq += 1;
-  detectingProject = false;
-  if (clearAutoPort && detectedPortValue != null &&
-      fPort.value.trim() === String(detectedPortValue)) fPort.value = '';
-  detectedPortValue = null;
+  draft.detectRequestSeq += 1;
+  draft.detectingProject = false;
+  if (clearAutoPort && draft.detectedPortValue != null &&
+      fPort.value.trim() === String(draft.detectedPortValue)) fPort.value = '';
+  draft.detectedPortValue = null;
   btnDetectProject.disabled = false;
   btnPickCwd.disabled = false;
   detectPanel.hidden = true;
@@ -745,26 +650,28 @@ function resetDetection(clearAutoPort = false) {
 }
 
 function modalLifecycleChanged() {
-  if (!editingAppOriginal) return false;
+  const { selectedCommandSpec } = draft;
+  if (!draft.editingAppOriginal) return false;
   const currentPort = modalKind === 'task' || externalResourceMode() ? null
     : readPortValue();
-  return fCmd.value.trim() !== (editingAppOriginal.command || '') ||
-    (fCwd.value.trim() || null) !== (editingAppOriginal.cwd || null) ||
-    currentPort !== (editingAppOriginal.port == null ? null : editingAppOriginal.port) ||
-    modalKind !== (editingAppOriginal.kind || 'service') ||
+  return fCmd.value.trim() !== (draft.editingAppOriginal.command || '') ||
+    (fCwd.value.trim() || null) !== (draft.editingAppOriginal.cwd || null) ||
+    currentPort !== (draft.editingAppOriginal.port == null ? null : draft.editingAppOriginal.port) ||
+    modalKind !== (draft.editingAppOriginal.kind || 'service') ||
     ((modalKind === 'program' || modalKind === 'task')
-      && fElevated.checked !== editingAppOriginal.elevated) ||
+      && fElevated.checked !== draft.editingAppOriginal.elevated) ||
     JSON.stringify(selectedCommandSpec) !==
-      JSON.stringify(editingAppOriginal.commandSpec) ||
-    selectedScheduledTaskPath() !== (editingAppOriginal.scheduledTaskPath || null) ||
+      JSON.stringify(draft.editingAppOriginal.commandSpec) ||
+    selectedScheduledTaskPath() !== (draft.editingAppOriginal.scheduledTaskPath || null) ||
     dockerResourceKey(selectedDockerResource()) !==
-      dockerResourceKey(editingAppOriginal.dockerResource);
+      dockerResourceKey(draft.editingAppOriginal.dockerResource);
 }
 
 function refreshEditSaveMode() {
-  const lifecycle = editingAppOriginal && editingAppOriginal.lifecycle;
-  const externalMonitor = !!(editingAppOriginal && (
-    editingAppOriginal.scheduledTaskPath || editingAppOriginal.dockerResource
+  const { detectingProject } = draft;
+  const lifecycle = draft.editingAppOriginal && draft.editingAppOriginal.lifecycle;
+  const externalMonitor = !!(draft.editingAppOriginal && (
+    draft.editingAppOriginal.scheduledTaskPath || draft.editingAppOriginal.dockerResource
   ));
   const observedRunning = !!(lifecycle && lifecycle.status === 'running');
   const running = observedRunning && !externalMonitor;
@@ -774,7 +681,7 @@ function refreshEditSaveMode() {
   const isTask = modalKind === 'task';
   const stopVerb = isTask ? '中止任务' : '停止服务';
   const canStop = hasCapability('stop_managed');
-  const commandBlocked = compatibilityStatus(selectedCompatibility) === 'blocked';
+  const commandBlocked = compatibilityStatus(draft.selectedCompatibility) === 'blocked';
   editRunningNotice.hidden = !running && !lifecycleUnavailable && !observedRunning;
   if (externalMonitor && observedRunning) {
     setText(editRunningNotice, '该 Guard 正由 Windows 任务计划程序运行；这里只修改监控卡片，不会停止外部任务。');
@@ -788,14 +695,14 @@ function refreshEditSaveMode() {
   }
   setText(appStopEdit, stopVerb);
   appStopEdit.hidden = externalMonitor || !running || !canStop || !lifecycle.canManage;
-  appStopEdit.disabled = appSaving || !canStop || !lifecycle || !lifecycle.canManage;
+  appStopEdit.disabled = draft.appSaving || !canStop || !lifecycle || !lifecycle.canManage;
   appSave.hidden = false;
-  const willAttach = !!(!editingAppId && pendingAttach && modalKind === 'service'
+  const willAttach = !!(!draft.editingAppId && draft.pendingAttach && modalKind === 'service'
     && !externalResourceMode()
-    && readPortValue() === pendingAttach.port);
+    && readPortValue() === draft.pendingAttach.port);
   setText(appSave, willAttach ? '保存并认领' : '保存');
-  setKindButtonsDisabled(appSaving);
-  appSave.disabled = appSaving || needsStop || commandBlocked
+  setKindButtonsDisabled(draft.appSaving);
+  appSave.disabled = draft.appSaving || needsStop || commandBlocked
     || (lifecycleUnavailable && modalLifecycleChanged())
     || (willAttach && detectingProject);
   appSave.title = commandBlocked ? '当前命令或路径不可用，请先修正'
@@ -803,7 +710,7 @@ function refreshEditSaveMode() {
       ? '运行身份无法验证，不能修改生命周期配置'
       : needsStop ? (canStop ? '请先在当前面板' + stopVerb
       : platformPresentation().lifecycleNotice)
-      : (willAttach && detectingProject ? '正在识别可靠的项目启动命令' : '');
+      : (willAttach && draft.detectingProject ? '正在识别可靠的项目启动命令' : '');
 }
 
 function setModalKind(kind) {
@@ -843,7 +750,7 @@ function setModalKind(kind) {
     : modalKind === 'task'
     ? '选择脚本后自动生成执行命令，也可以手动填写'
     : '选择项目后自动识别启动命令，也可以手动填写';
-  appModalTitle.textContent = (editingAppId ? '编辑' : '添加') +
+  appModalTitle.textContent = (draft.editingAppId ? '编辑' : '添加') +
     (modalKind === 'task' ? '批处理任务'
       : modalKind === 'program' ? '程序' : '服务');
   refreshEditSaveMode();
@@ -855,7 +762,7 @@ function setKindButtonsDisabled(disabled) {
 }
 
 function handleModalKindChange(nextKind) {
-  if (appSaving) return;
+  if (draft.appSaving) return;
   const targetKind = ['service', 'task', 'program'].includes(nextKind) ? nextKind : 'service';
   if (targetKind === modalKind) return;
   cancelPendingCommandParse();
@@ -879,7 +786,7 @@ function handleModalKindChange(nextKind) {
     }
     contextValidationDirty = true;
     scheduleCommandParse(0, 'context');
-  } else if (!selectedCommandSpec && shouldParseTextCommand()) {
+  } else if (!draft.selectedCommandSpec && shouldParseTextCommand()) {
     commandSpecDirty = true;
     contextValidationDirty = false;
     scheduleCommandParse(0, 'text');
@@ -892,18 +799,21 @@ kindRow.querySelectorAll('.kind-btn').forEach(b =>
   b.addEventListener('click', () => handleModalKindChange(b.dataset.kind)));
 
 export function openAppModal(app, presetKind, focusAction = '') {
-  editingAppId = app ? app.id : null;
-  pendingAttach = hasCapability('attach_external') && !editingAppId && app
-    && Number.isInteger(app.attachPid)
-    && app.attachPid > 0 && Number.isInteger(Number(app.port))
-    ? {
-        pid: app.attachPid,
-        port: Number(app.port),
-        instanceKey: app.attachInstanceKey || null,
-        command: (app.command || '').trim(),
-      }
-    : null;
-  editingAppOriginal = app ? {
+  editorEpoch++;
+  draft.appSaving = false;
+  draft.editingAppId = app ? app.id : null;
+  let pendingAttach = null;
+  if (!draft.editingAppId && app && Number.isInteger(app.attachPid)
+      && app.attachPid > 0 && Number.isInteger(Number(app.port))) {
+    pendingAttach = hasCapability('attach_external') ? {
+      pid: app.attachPid,
+      port: Number(app.port),
+      instanceKey: app.attachInstanceKey || null,
+      command: (app.command || '').trim(),
+    } : null;
+  }
+  draft.pendingAttach = pendingAttach;
+  draft.editingAppOriginal = app ? {
     command: app.command || '', cwd: app.cwd || null,
     port: app.port == null ? null : app.port,
     kind: app.kind || 'service', running: !!app.running,
@@ -916,8 +826,8 @@ export function openAppModal(app, presetKind, focusAction = '') {
   resetDetection();
   resetCommandParse();
   clearPendingIcon();
-  removeStoredIcon = false;
-  selectedGlyph = (app && app.glyph) || null;
+  draft.removeStoredIcon = false;
+  draft.selectedGlyph = (app && app.glyph) || null;
   setStructuredCommand(
     app && app.commandSpec,
     app && app.platformCompatibility,
@@ -966,27 +876,30 @@ export function openAppModal(app, presetKind, focusAction = '') {
   if (!dockerResourceField.hidden) loadDockerResources((app && app.dockerResource) || null);
   /* 监听进程的 argv 往往只是框架子进程（如 next-server），不一定适合作为
      下次启动命令。打开认领表单时同时读取项目配置，让用户选择可靠命令。 */
-  if (pendingAttach && fCwd.value.trim()) detectProject();
+  if (draft.pendingAttach && fCwd.value.trim()) detectProject();
 }
 export function closeAppModal() {
+  editorEpoch++;
+  draft.appSaving = false;
   closeLayer(appModalMask);
   resetDetection();
   resetCommandParse();
-  editingAppId = null;
-  editingAppOriginal = null;
+  draft.editingAppId = null;
+  draft.editingAppOriginal = null;
   clearPendingIcon();
-  selectedGlyph = null;
-  removeStoredIcon = false;
-  pendingAttach = null;
+  draft.selectedGlyph = null;
+  draft.removeStoredIcon = false;
+  draft.pendingAttach = null;
   fCmd.readOnly = false;
   cwdField.hidden = false;
   btnPickScript.hidden = false;
   btnDetectProject.hidden = false;
   setStructuredCommand(null, null);
+  refreshEditSaveMode();
 }
 
 function applyDetectedCandidate(candidate, option) {
-  const previousAutoPort = detectedPortValue == null ? '' : String(detectedPortValue);
+  const previousAutoPort = draft.detectedPortValue == null ? '' : String(draft.detectedPortValue);
   const currentPort = fPort.value.trim();
   fCmd.value = candidate.command || '';
   resetCommandParse();
@@ -1000,13 +913,13 @@ function applyDetectedCandidate(candidate, option) {
   if (candidate.port != null) {
     if (!currentPort || currentPort === previousAutoPort) {
       fPort.value = String(candidate.port);
-      detectedPortValue = candidate.port;
+      draft.detectedPortValue = candidate.port;
     } else {
-      detectedPortValue = null;
+      draft.detectedPortValue = null;
     }
   } else {
     if (previousAutoPort && currentPort === previousAutoPort) fPort.value = '';
-    detectedPortValue = null;
+    draft.detectedPortValue = null;
   }
   detectList.querySelectorAll('.detect-option').forEach(node => {
     const active = node === option;
@@ -1070,18 +983,18 @@ function renderDetection(result) {
 async function detectProject() {
   const cwd = fCwd.value.trim();
   if (!cwd) return fieldError(fCwd, '请先选择项目文件夹');
-  const requestSeq = ++detectRequestSeq;
+  const requestSeq = ++draft.detectRequestSeq;
   detectPanel.hidden = false;
   detectSummary.textContent = '正在读取项目配置…';
   detectFiles.textContent = '';
   detectList.replaceChildren();
   btnDetectProject.disabled = true;
   btnPickCwd.disabled = true;
-  detectingProject = true;
+  draft.detectingProject = true;
   refreshEditSaveMode();
   try {
     const result = await act(post('/api/project/detect', { cwd }));
-    if (requestSeq !== detectRequestSeq) return;
+    if (requestSeq !== draft.detectRequestSeq) return;
     if (!result || result.ok === false) {
       detectSummary.textContent = '识别失败，请检查文件夹后重试';
       return;
@@ -1091,19 +1004,19 @@ async function detectProject() {
       renderIconPreview();
     }
     renderDetection(result);
-    if (pendingAttach && !editingAppId &&
-        fCmd.value.trim() === pendingAttach.command) {
+    if (draft.pendingAttach && !draft.editingAppId &&
+        fCmd.value.trim() === draft.pendingAttach.command) {
       const candidates = Array.isArray(result.candidates) ? result.candidates : [];
       const index = candidates.findIndex(candidate =>
-        candidate.kind !== 'task' && Number(candidate.port) === pendingAttach.port);
+        candidate.kind !== 'task' && Number(candidate.port) === draft.pendingAttach.port);
       if (index >= 0) {
         const option = detectList.querySelectorAll('.detect-option')[index];
         applyDetectedCandidate(candidates[index], option);
       }
     }
   } finally {
-    if (requestSeq === detectRequestSeq) {
-      detectingProject = false;
+    if (requestSeq === draft.detectRequestSeq) {
+      draft.detectingProject = false;
       btnDetectProject.disabled = false;
       btnPickCwd.disabled = false;
       refreshEditSaveMode();
@@ -1123,8 +1036,9 @@ function clearFieldError(input) {
 }
 
 async function stopEditingApp() {
-  if (!editingAppId || !editingAppOriginal || !editingAppOriginal.lifecycle) return;
-  const intent = editingAppOriginal.lifecycle;
+  if (!draft.editingAppId || !draft.editingAppOriginal || !draft.editingAppOriginal.lifecycle) return;
+  const epoch = editorEpoch;
+  const intent = draft.editingAppOriginal.lifecycle;
   if (!intent.canManage) {
     toast('运行身份无法验证，已禁止停止；请查看诊断');
     return;
@@ -1133,51 +1047,54 @@ async function stopEditingApp() {
     toast(platformPresentation().lifecycleNotice);
     return;
   }
-  appSaving = true;
+  draft.appSaving = true;
   refreshEditSaveMode();
   const isTask = modalKind === 'task';
   toast((isTask ? '正在中止任务' : '正在停止服务') + '，编辑内容会保留…');
   try {
     const { result, stateIsFresh } = await runLifecycleMutation(
       () => act(post(
-        '/api/apps/' + editingAppId + '/stop',
+        '/api/apps/' + draft.editingAppId + '/stop',
         lifecyclePayload(intent, { force: false }),
       )),
       refreshLifecycleState,
     );
-    const latest = findApp(editingAppId);
+    if (epoch !== editorEpoch) return;
+    const latest = findApp(draft.editingAppId);
     if (latest) {
-      editingAppOriginal.running = !!latest.running;
-      editingAppOriginal.lifecycle = lifecycleSnapshot(latest, currentPlatform());
+      draft.editingAppOriginal.running = !!latest.running;
+      draft.editingAppOriginal.lifecycle = lifecycleSnapshot(latest, currentPlatform());
     }
     if ((result && result.ok !== false) || (latest && !latest.running
-        && editingAppOriginal.lifecycle.status === 'stopped')) {
+        && draft.editingAppOriginal.lifecycle.status === 'stopped')) {
       toast((isTask ? '任务已中止' : '服务已停止') + '，可以继续编辑并保存');
     } else {
       offerForceStopAfterTimeout(
         result,
         intent,
-        editingAppId,
+        draft.editingAppId,
         latest && latest.name,
         stateIsFresh,
         stopped => {
-          if (!stopped) return;
-          editingAppOriginal.running = !!stopped.running;
-          editingAppOriginal.lifecycle = lifecycleSnapshot(stopped, currentPlatform());
+          if (!stopped || epoch !== editorEpoch) return;
+          draft.editingAppOriginal.running = !!stopped.running;
+          draft.editingAppOriginal.lifecycle = lifecycleSnapshot(stopped, currentPlatform());
           refreshEditSaveMode();
         },
       );
     }
   } finally {
-    appSaving = false;
-    refreshEditSaveMode();
+    if (epoch === editorEpoch) {
+      draft.appSaving = false;
+      refreshEditSaveMode();
+    }
   }
 }
 
 function rememberSavedApp(app, id, body) {
   const savedSpec = app.commandSpec || body.commandSpec || null;
-  editingAppId = id;
-  editingAppOriginal = {
+  draft.editingAppId = id;
+  draft.editingAppOriginal = {
     command: body.command,
     cwd: body.cwd,
     port: body.port,
@@ -1196,7 +1113,7 @@ function rememberSavedApp(app, id, body) {
 
 function captureSaveDraftSnapshot() {
   return {
-    editingAppId,
+    editingAppId: draft.editingAppId,
     modalKind,
     name: fName.value.trim(),
     command: fCmd.value.trim(),
@@ -1224,59 +1141,66 @@ function sameSaveDraftSnapshot(a, b) {
 }
 
 function validateProgramCommandSpec() {
-  if (!selectedCommandSpec || selectedCommandSpec.mode !== 'direct'
-      || !String(selectedCommandSpec.executable || '').toLowerCase().endsWith('.exe')) {
+  if (!draft.selectedCommandSpec || draft.selectedCommandSpec.mode !== 'direct'
+      || !String(draft.selectedCommandSpec.executable || '').toLowerCase().endsWith('.exe')) {
     fieldError(fCmd, '请选择一个 EXE 程序');
     return false;
   }
-  selectedCommandSpec = {
-    ...selectedCommandSpec,
+  draft.selectedCommandSpec = {
+    ...draft.selectedCommandSpec,
     args: fProgramArgs.value.split(/\r?\n/).filter(value => value !== ''),
   };
   return true;
 }
 
 function validateElevatedTaskCommandSpec() {
-  const mode = selectedCommandSpec && selectedCommandSpec.mode;
-  if (!selectedCommandSpec || commandSpecDirty || commandSpecSource === 'parsed'
+  const mode = draft.selectedCommandSpec && draft.selectedCommandSpec.mode;
+  if (!draft.selectedCommandSpec || commandSpecDirty || commandSpecSource === 'parsed'
       || !hasTrustedElevatedTaskSource()
-      || selectedCommandSpec.needsReview
+      || draft.selectedCommandSpec.needsReview
       || !['direct', 'cmd', 'powershell'].includes(mode)
-      || selectedCommandSpec.text != null) {
+      || draft.selectedCommandSpec.text != null) {
     fieldError(fCmd, '管理员批处理必须使用“选择脚本”生成的结构化命令');
     return false;
   }
   return true;
 }
 
+function publishSavedApp(app) {
+  if (typeof window.__commitMutation === 'function') window.__commitMutation({ type: 'app-upsert', app });
+  else emitMutation({ type: 'app-upsert', app });
+}
+
 async function saveApp() {
-  if (appSaving) return;
+  const epoch = editorEpoch;
+  if (draft.appSaving) return;
   const initialName = fName.value.trim();
   const initialCommand = fCmd.value.trim();
   if (!initialName) return fieldError(fName, '请填写名称');
   if (!initialCommand) return fieldError(
     fCmd, modalKind === 'task' ? '请填写执行命令' : '请填写启动命令');
   if (modalKind === 'program' && !validateProgramCommandSpec()) return;
+  const { editingAppOriginal } = draft;
   const isEditingRunningUnchanged = !!(
     editingAppOriginal && editingAppOriginal.running && !commandSpecDirty
   );
   const needsTextParse = shouldParseTextCommand() && (
     commandSpecDirty
-    || (!selectedCommandSpec && !isEditingRunningUnchanged)
+    || (!draft.selectedCommandSpec && !isEditingRunningUnchanged)
     || (currentPlatform() === 'windows'
       && !(editingAppOriginal && editingAppOriginal.running)
-      && selectedCommandSpec && selectedCommandSpec.mode === 'legacy-posix')
+      && draft.selectedCommandSpec && draft.selectedCommandSpec.mode === 'legacy-posix')
   );
   const needsContextValidation = !needsTextParse
     && !externalResourceMode()
     && modalKind !== 'program'
-    && !!selectedCommandSpec
+    && !!draft.selectedCommandSpec
     && (contextValidationDirty
-      || (commandParseTimer !== null && commandParseMode === 'context'));
+      || (commandParseTimer !== null && draft.commandParseMode === 'context'));
   if (needsTextParse || needsContextValidation) {
     const draftBeforeParse = captureSaveDraftSnapshot();
     let parsed = null;
-    appSaving = true;
+    draft.appSaving = true;
     setKindButtonsDisabled(true);
     refreshEditSaveMode();
     try {
@@ -1285,11 +1209,13 @@ async function saveApp() {
         mode: needsTextParse ? 'text' : 'context',
       });
     } finally {
-      appSaving = false;
-      setKindButtonsDisabled(false);
-      refreshEditSaveMode();
+      if (epoch === editorEpoch) {
+        draft.appSaving = false;
+        setKindButtonsDisabled(false);
+        refreshEditSaveMode();
+      }
     }
-    if (!parsed || !appModalMask.classList.contains('open')
+    if (epoch !== editorEpoch || !parsed || editingAppOriginal !== draft.editingAppOriginal || !appModalMask.classList.contains('open')
         || !sameSaveDraftSnapshot(draftBeforeParse, captureSaveDraftSnapshot())) {
       return;
     }
@@ -1300,6 +1226,7 @@ async function saveApp() {
   if (!command) return fieldError(
     fCmd, modalKind === 'task' ? '请填写执行命令' : '请填写启动命令');
   if (modalKind === 'program' && !validateProgramCommandSpec()) return;
+  const { selectedCompatibility } = draft;
   if (compatibilityStatus(selectedCompatibility) === 'blocked') {
     return fieldError(fCmd, commandCompatibility.textContent || '当前命令或路径不可用，请先修正');
   }
@@ -1316,58 +1243,59 @@ async function saveApp() {
     openUrl: openUrl || null,
     cwd: fCwd.value.trim() || null,
     port,
-    glyph: selectedGlyph || null,
+    glyph: draft.selectedGlyph || null,
     kind: modalKind,
     scheduledTaskPath: selectedScheduledTaskPath(),
     dockerResource: selectedDockerResource(),
     elevated: (modalKind === 'program' || modalKind === 'task')
       && fElevated.checked && !externalResourceMode(),
   };
+  const { selectedCommandSpec } = draft;
   if (selectedCommandSpec) body.commandSpec = selectedCommandSpec;
   if (externalResourceMode()) delete body.commandSpec;
   if (editingAppOriginal && editingAppOriginal.lifecycle) {
     body.expectedGeneration = editingAppOriginal.lifecycle.expectedGeneration;
   }
-  const wasCreating = !editingAppId;
-  const attachRequest = wasCreating && hasCapability('attach_external') && pendingAttach
+  const { pendingIcon, removeStoredIcon, editingAppId: editingId } = draft;
+  const wasCreating = !editingId;
+  const attachRequest = wasCreating && hasCapability('attach_external') && draft.pendingAttach
     && modalKind === 'service'
     && !externalResourceMode()
-    && port === pendingAttach.port ? { ...pendingAttach } : null;
+    && port === draft.pendingAttach.port ? { ...draft.pendingAttach } : null;
   if (attachRequest) body.attachPid = attachRequest.pid;
-  appSaving = true;
+  draft.appSaving = true;
   refreshEditSaveMode();
   try {
-    const app = editingAppId
-      ? await act(put('/api/apps/' + editingAppId, body))
+    const app = editingId
+      ? await act(put('/api/apps/' + editingId, body))
       : await act(post('/api/apps', body));
     if (!app || app.ok === false) {
       if (!wasCreating && isGenerationMismatch(app)) {
         await refreshLifecycleState(app);
       }
+      if (epoch !== editorEpoch) return;
       if (!wasCreating) {
-        const latest = findApp(editingAppId);
+        const latest = findApp(editingId);
         if (latest) {
-          editingAppOriginal.running = !!latest.running;
-          editingAppOriginal.lifecycle = lifecycleSnapshot(latest, currentPlatform());
+          draft.editingAppOriginal.running = !!latest.running;
+          draft.editingAppOriginal.lifecycle = lifecycleSnapshot(latest, currentPlatform());
         }
       }
-      if (app && app.requiresStop && editingAppOriginal) {
-        editingAppOriginal.running = true;
+      if (app && app.requiresStop && draft.editingAppOriginal) {
+        draft.editingAppOriginal.running = true;
       }
       refreshEditSaveMode();
       return;
     }
-    const id = app.id || editingAppId;
+    const id = app.id || editingId;
     const attachSucceeded = !!(attachRequest && app.attached);
-    if (attachSucceeded && app.cwd) {
-      body.cwd = app.cwd;
-      fCwd.value = app.cwd;
+    if (epoch === editorEpoch) {
+      if (attachSucceeded && app.cwd) {
+        body.cwd = app.cwd;
+        fCwd.value = app.cwd;
+      }
+      rememberSavedApp(attachSucceeded ? { ...app, running: true } : app, id, body);
     }
-    rememberSavedApp(
-      attachSucceeded ? { ...app, running: true } : app,
-      id,
-      body,
-    );
     if (pendingIcon && id) {
       try {
         const r = await fetch('/api/apps/' + id + '/icon', {
@@ -1378,7 +1306,7 @@ async function saveApp() {
         const j = await r.json();
         if (!r.ok || (j && j.ok === false)) {
           toast((j && j.error) || '图标上传失败，配置已保存，可直接重试');
-          window.__commitMutation({ type: 'app-upsert', app });
+          publishSavedApp(app);
           return;
         }
         if (j && j.icon) app.icon = j.icon;
@@ -1386,30 +1314,33 @@ async function saveApp() {
         bumpMutationEpoch();   // 原生 fetch 不经过 req，手动作废在途旧快照
       } catch (e) {
         toast('图标上传失败：' + e.message + '。配置已保存，可直接重试');
-        window.__commitMutation({ type: 'app-upsert', app });
+        publishSavedApp(app);
         return;
       }
     } else if (removeStoredIcon && id) {
       const result = await act(del('/api/apps/' + id + '/icon'));
       if (!result || result.ok === false) {
         toast('配置已保存，但图标清除失败，可直接重试');
-        window.__commitMutation({ type: 'app-upsert', app });
+        publishSavedApp(app);
         return;
       }
-      removeStoredIcon = false;
+      if (epoch === editorEpoch) draft.removeStoredIcon = false;
       app.icon = null;
       bumpIconVer(id);
     }
+    publishSavedApp(app);
+    if (epoch !== editorEpoch) return;
     closeAppModal();
-    window.__commitMutation({ type: 'app-upsert', app });
     if (attachSucceeded) toast('已加入启动台并认领正在运行的进程');
     if (body.elevated) {
       const broker = (state.data && state.data.elevationBroker) || {};
       if (!broker.sessionAuthorized) openBrokerPassword();
     }
   } finally {
-    appSaving = false;
-    refreshEditSaveMode();
+    if (epoch === editorEpoch) {
+      draft.appSaving = false;
+      refreshEditSaveMode();
+    }
   }
 }
 
@@ -1422,7 +1353,7 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
   appStopEdit.addEventListener('click', stopEditingApp);
   fScheduledTaskPath.addEventListener('change', () => {
     if (selectedScheduledTaskPath()) fDockerResource.value = '';
-    syncScheduledTaskMode({ inferKind: !editingAppId });
+    syncScheduledTaskMode({ inferKind: !draft.editingAppId });
     renderIconPreview();
   });
   btnRefreshScheduledTasks.addEventListener('click', () => {
@@ -1430,7 +1361,7 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
   });
   fDockerResource.addEventListener('change', () => {
     if (selectedDockerResource()) fScheduledTaskPath.value = '';
-    syncScheduledTaskMode({ inferKind: !editingAppId });
+    syncScheduledTaskMode({ inferKind: !draft.editingAppId });
     renderIconPreview();
   });
   btnRefreshDockerResources.addEventListener('click', () => {
@@ -1515,9 +1446,9 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
     }
   });
   fProgramArgs.addEventListener('input', () => {
-    if (selectedCommandSpec && selectedCommandSpec.mode === 'direct') {
-      selectedCommandSpec = {
-        ...selectedCommandSpec,
+    if (draft.selectedCommandSpec && draft.selectedCommandSpec.mode === 'direct') {
+      draft.selectedCommandSpec = {
+        ...draft.selectedCommandSpec,
         args: fProgramArgs.value.split(/\r?\n/).filter(value => value !== ''),
       };
     }
@@ -1540,7 +1471,7 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
     } else if (commandSpecDirty && shouldParseTextCommand()) {
       contextValidationDirty = false;
       scheduleCommandParse(0, 'text');
-    } else if (!selectedCommandSpec && shouldParseTextCommand()) {
+    } else if (!draft.selectedCommandSpec && shouldParseTextCommand()) {
       commandSpecDirty = true;
       contextValidationDirty = false;
       scheduleCommandParse(0, 'text');
@@ -1581,11 +1512,11 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
   });
   btnRemoveIcon.addEventListener('click', () => {
     clearPendingIcon();
-    selectedGlyph = null;
+    draft.selectedGlyph = null;
     syncGlyphGrid();
-    if (editingAppId) {
-      const a = findApp(editingAppId);
-      removeStoredIcon = !!(a && a.icon);
+    if (draft.editingAppId) {
+      const a = findApp(draft.editingAppId);
+      draft.removeStoredIcon = !!(a && a.icon);
     }
     renderIconPreview();
   });
@@ -1593,143 +1524,4 @@ export function initAppModal({ onAddService, onAddTask, onAddProgram }) {
   /* 非 textarea 字段回车直接保存 */
   [fName, fCwd, fPort, fOpenUrl].forEach(inp =>
     inp.addEventListener('keydown', e => { if (e.key === 'Enter') saveApp(); }));
-}
-
-/* ============================================================
-   日志抽屉
-   ============================================================ */
-let logTimer = null;
-let logAppId = null;
-let logRequestSeq = 0;
-let logController = null;
-let logIsConsole = false;
-
-function logEndpoint(appId) {
-  return logIsConsole ? '/api/console/log?tail=300'
-    : '/api/apps/' + appId + '/logs?tail=300';
-}
-
-export function openLogs(app) {
-  openLogDrawer(app.id, (app.name || '') + ' · 日志');
-}
-export function openConsoleLog() {
-  openLogDrawer('console', '总控台 · 日志');
-}
-function openLogDrawer(appId, title) {
-  closeLogs();
-  logAppId = appId;
-  logIsConsole = appId === 'console';
-  const requestSeq = ++logRequestSeq;
-  drawerTitle.textContent = title;
-  logPre.textContent = '加载中…';
-  logSourceStatus.hidden = true;
-  logTaskHistoryEnable.hidden = true;
-  logBody.setAttribute('aria-busy', 'true');
-  openLayer(logDrawer, drawerClose);
-  drawerMask.classList.add('open');
-  drawerMask.setAttribute('aria-hidden', 'false');
-  fetchLogs(appId, requestSeq);
-}
-async function fetchLogs(appId, requestSeq) {
-  if (!logAppId || logAppId !== appId || requestSeq !== logRequestSeq) return;
-  const controller = new AbortController();
-  logController = controller;
-  try {
-    const r = await fetch(logEndpoint(appId), {
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const j = await r.json();
-    if (logAppId !== appId || requestSeq !== logRequestSeq) return;
-    const firstLoad = logPre.textContent === '加载中…';
-    const nearBottom = firstLoad ||
-      logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight < 48;
-    const text = j.text || '暂无日志';
-    renderTaskHistorySource(j.taskHistory);
-    /* 增量追加新行：全量重写会打断用户选区并让滚动位置漂移。 */
-    const previous = firstLoad ? '' : logPre.textContent;
-    if (previous && text.startsWith(previous)) {
-      logPre.append(document.createTextNode(text.slice(previous.length)));
-    } else {
-      logPre.textContent = text;
-    }
-    logBody.setAttribute('aria-busy', 'false');
-    if (nearBottom) requestAnimationFrame(() => {
-      if (logAppId === appId && requestSeq === logRequestSeq) {
-        logBody.scrollTop = logBody.scrollHeight;
-      }
-    });
-  } catch (e) {
-    if (e.name !== 'AbortError' && logAppId === appId && requestSeq === logRequestSeq) {
-      if (logPre.textContent === '加载中…') logPre.textContent = '日志加载失败，正在重试…';
-      logBody.setAttribute('aria-busy', 'false');
-    }
-  } finally {
-    if (logController === controller) logController = null;
-    if (!document.hidden && logAppId === appId && requestSeq === logRequestSeq) {
-      logTimer = setTimeout(() => fetchLogs(appId, requestSeq), 1500);
-    }
-  }
-}
-
-function renderTaskHistorySource(taskHistory) {
-  const applicable = !!(taskHistory && taskHistory.applicable);
-  logSourceStatus.hidden = !applicable;
-  if (!applicable) {
-    logTaskHistoryEnable.hidden = true;
-    return;
-  }
-  const count = Number(taskHistory.eventCount) || 0;
-  if (taskHistory.enabled === true) {
-    logSourceText.textContent = 'Windows 任务历史已启用 · ' + count + ' 条事件';
-  } else if (taskHistory.enabled === false) {
-    logSourceText.textContent = 'Windows 任务历史未启用 · 当前显示已有记录';
-  } else {
-    logSourceText.textContent = 'Windows 任务历史状态不可用';
-  }
-  logTaskHistoryEnable.hidden = taskHistory.enabled !== false
-    || !hasCapability('manage_scheduled_task_history');
-}
-
-logTaskHistoryEnable.addEventListener('click', async () => {
-  if (!logAppId || logIsConsole || logTaskHistoryEnable.disabled) return;
-  logTaskHistoryEnable.disabled = true;
-  try {
-    const result = await act(post(
-      '/api/apps/' + logAppId + '/scheduled-history', { enabled: true }
-    ));
-    if (result && result.ok) {
-      toast('已启用 Windows 任务历史');
-      fetchLogs(logAppId, ++logRequestSeq);
-    }
-  } finally {
-    logTaskHistoryEnable.disabled = false;
-  }
-});
-export function closeLogs() {
-  logRequestSeq += 1;
-  if (logTimer) { clearTimeout(logTimer); logTimer = null; }
-  if (logController) { logController.abort(); logController = null; }
-  logAppId = null;
-  logSourceStatus.hidden = true;
-  logTaskHistoryEnable.hidden = true;
-  logBody.setAttribute('aria-busy', 'false');
-  closeLayer(logDrawer);
-  drawerMask.classList.remove('open');
-  drawerMask.setAttribute('aria-hidden', 'true');
-}
-export function initLogDrawer() {
-  drawerClose.addEventListener('click', closeLogs);
-  drawerMask.addEventListener('click', closeLogs);
-  document.addEventListener('visibilitychange', () => {
-    if (!logAppId) return;
-    if (document.hidden) {
-      logRequestSeq += 1;
-      if (logTimer) { clearTimeout(logTimer); logTimer = null; }
-      if (logController) { logController.abort(); logController = null; }
-    } else {
-      fetchLogs(logAppId, ++logRequestSeq);
-    }
-  });
 }

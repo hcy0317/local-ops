@@ -34,6 +34,52 @@ class WindowsProcessSamplingTests(unittest.TestCase):
         self.platform = windows.WindowsPlatform(".", "server.py")
         self.sid = self.platform.current_principal().identifier
 
+    def test_denied_session_uses_one_wts_snapshot_for_restricted_matches(self):
+        table = {pid: (0, "example.exe") for pid in (10, 20, 30)}
+
+        def session(pid):
+            if pid == self.platform.self_pid:
+                return 1
+            raise PermissionError(5, "denied")
+
+        with (
+            mock.patch.object(windows.telemetry, "_process_table", return_value=table),
+            mock.patch.object(windows.win32api, "OpenProcess", side_effect=PermissionError),
+            mock.patch.object(windows.win32ts, "ProcessIdToSessionId", side_effect=session),
+            mock.patch.object(windows.win32ts, "WTSEnumerateProcesses", return_value=[
+                (1, 10, "example.exe", None), (2, 20, "example.exe", None),
+            ]) as enumerate_processes,
+            mock.patch.object(self.platform, "_process_owner_sid", side_effect=PermissionError),
+            mock.patch.object(self.platform, "_wmi_keyword_rows") as wmi,
+        ):
+            snapshot = self.platform.processes_matching_keywords(["example.exe"])
+        enumerate_processes.assert_called_once_with()
+        wmi.assert_not_called()
+        self.assertEqual(set(snapshot.processes), {10})
+        self.assertTrue(snapshot.processes[10]["restricted"])
+        self.assertEqual(snapshot.processes[10]["sessionId"], 1)
+
+    def test_partial_com_import_does_not_bypass_native_scan(self):
+        with (
+            mock.patch.dict(sys.modules, {"win32com.client": SimpleNamespace()}),
+            mock.patch.object(windows.telemetry, "_process_table", return_value={}) as table,
+            mock.patch.object(windows.win32ts, "WTSEnumerateProcesses") as enumerate_processes,
+        ):
+            self.assertEqual(self.platform._query_process_keyword_rows(("example",)), [])
+        table.assert_called_once_with(names=True)
+        enumerate_processes.assert_not_called()
+
+    def test_failed_session_snapshot_retries_via_wmi(self):
+        with (
+            mock.patch.object(windows.telemetry, "_process_table", return_value={10: (0, "example")}),
+            mock.patch.object(windows.win32api, "OpenProcess", side_effect=PermissionError),
+            mock.patch.object(windows.win32ts, "ProcessIdToSessionId", side_effect=PermissionError),
+            mock.patch.object(windows.win32ts, "WTSEnumerateProcesses", side_effect=OSError),
+            mock.patch.object(self.platform, "_wmi_keyword_rows", return_value=[]) as wmi,
+        ):
+            self.assertEqual(self.platform._query_process_keyword_rows(("example",)), [])
+        wmi.assert_called_once_with(("example",))
+
     def test_process_details_use_one_fresh_parent_table_per_snapshot(self):
         processes = {pid: _process(pid) for pid in (10, 20, 30)}
         with mock.patch.object(psutil, "Process", side_effect=processes.__getitem__), \

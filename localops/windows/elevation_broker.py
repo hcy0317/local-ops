@@ -36,6 +36,12 @@ import winerror
 import win32com.client
 from win32com.shell import shell
 
+from localops.platform.windows.scheduled_tasks import direct_scheduler
+from localops.windows.broker_layout import (
+    _bundle_entries, _bundle_metadata, _bundle_sort_key, _metadata_identity,
+    _program_data_dir, install_incomplete_path as _marker_path,
+    public_config_path as _public_path,
+)
 from localops.elevation_broker import (
     BROKER_INSTALL_SCHEMA,
     BROKER_PUBLIC_SCHEMA,
@@ -93,11 +99,6 @@ _INSTALL_INCOMPLETE_SCHEMA = "localops-elevation-install-incomplete.v1"
 _ACTIVE_TASK_STATES = {2, 4}
 
 
-def _program_data_dir() -> Path:
-    root = os.environ.get("ProgramData") or r"C:\ProgramData"
-    return Path(root) / "LocalOps"
-
-
 def _verify_broker_data_ancestors(*, require_localops: bool) -> None:
     raw_root = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
     root = Path(os.path.abspath(raw_root))
@@ -134,7 +135,7 @@ def _program_files_broker_dir() -> Path:
 
 
 def public_config_path() -> Path:
-    return _program_data_dir() / "elevation-broker.json"
+    return _public_path(_program_data_dir())
 
 
 def secret_config_path() -> Path:
@@ -142,7 +143,7 @@ def secret_config_path() -> Path:
 
 
 def install_incomplete_path() -> Path:
-    return _program_data_dir() / "elevation-install-incomplete.json"
+    return _marker_path(_program_data_dir())
 
 
 def capability_dir() -> Path:
@@ -422,59 +423,6 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _bundle_sort_key(name: str) -> tuple[str, str]:
-    return name.casefold(), name
-
-
-def _bundle_metadata(path: Path, *, directory: bool) -> os.stat_result:
-    metadata = path.stat(follow_symlinks=False)
-    attributes = int(getattr(metadata, "st_file_attributes", 0))
-    expected = stat.S_ISDIR(metadata.st_mode) if directory else stat.S_ISREG(
-        metadata.st_mode
-    )
-    if (not expected or path.is_symlink()
-            or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-        raise OSError("broker bundle contains a reparse or invalid entry")
-    return metadata
-
-
-def _bundle_entries(root: Path):
-    _bundle_metadata(root, directory=True)
-
-    def visit(directory: Path):
-        _bundle_metadata(directory, directory=True)
-        with os.scandir(directory) as iterator:
-            entries = sorted(list(iterator), key=lambda item: _bundle_sort_key(
-                item.name
-            ))
-        folded = [entry.name.casefold() for entry in entries]
-        if len(folded) != len(set(folded)):
-            raise OSError("broker bundle contains case-folding name collisions")
-        for entry in entries:
-            candidate = directory / entry.name
-            metadata = candidate.stat(follow_symlinks=False)
-            attributes = int(getattr(metadata, "st_file_attributes", 0))
-            if (entry.is_symlink()
-                    or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                raise OSError("broker bundle contains a reparse point")
-            if stat.S_ISDIR(metadata.st_mode):
-                yield "D", candidate, metadata
-                yield from visit(candidate)
-            elif stat.S_ISREG(metadata.st_mode):
-                yield "F", candidate, metadata
-            else:
-                raise OSError("broker bundle contains an invalid entry")
-
-    yield from visit(root)
-
-
-def _metadata_identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
-    return (
-        int(metadata.st_dev), int(metadata.st_ino), int(metadata.st_size),
-        int(metadata.st_mtime_ns),
-    )
 
 
 def _hash_stable_file(digest, path: Path, expected: os.stat_result) -> None:
@@ -1272,9 +1220,7 @@ def _stop(request: dict[str, object], owner_sid: str) -> dict[str, object]:
 
 def _scheduled(request: dict[str, object], owner_sid: str) -> dict[str, object]:
     normalized = normalize_scheduled_request(request)
-    from localops.platform.windows import WindowsPlatform
-
-    platform = WindowsPlatform(os.getcwd(), sys.executable)
+    platform = direct_scheduler(os.getcwd(), sys.executable)
     if platform.current_principal().identifier.casefold() != owner_sid.casefold():
         return {
             "ok": False, "code": "BROKER_SCHEDULED_OWNER_MISMATCH",
@@ -1323,9 +1269,7 @@ def _scheduled_runtime(path: str, owner_sid: str) -> dict[str, object]:
     normalized = normalize_scheduled_request({
         "operation": "query", "paths": [path]
     })["paths"][0]
-    from localops.platform.windows import WindowsPlatform
-
-    platform = WindowsPlatform(os.getcwd(), sys.executable)
+    platform = direct_scheduler(os.getcwd(), sys.executable)
     if platform.current_principal().identifier.casefold() != owner_sid.casefold():
         raise PermissionError("scheduled task owner SID changed")
     row = platform.scheduled_task_runtime(str(normalized))

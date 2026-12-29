@@ -1541,6 +1541,24 @@ class StateTests(unittest.TestCase):
 
 
 class LogTests(unittest.TestCase):
+    def test_reverse_tail_matches_decoded_lines_across_rotations(self):
+        from localops.services.log_service import _decode_log_bytes, _tail_file_lines
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(server, "LOGS_DIR", td):
+            path = os.path.join(td, "a.log")
+            older = b"one\ntwo\n\n"
+            with open(path + ".1", "wb") as stream:
+                stream.write(older)
+            for data in (b"a\nb\n\n", b"a\r\nb\r\n\r\n", b"a\nb\n\n\n", b"a\nb", b"\n\n"):
+                with open(path, "wb") as stream:
+                    stream.write(data)
+                lines = _decode_log_bytes(data).splitlines()
+                combined = _decode_log_bytes(older).splitlines() + lines
+                for count in range(1, 7):
+                    with self.subTest(data=data, count=count):
+                        self.assertEqual(_tail_file_lines(path, count, block_size=1), lines[-count:])
+                        self.assertEqual(server.read_log_tail("a", count), "\n".join(combined[-count:]))
+
     def test_rotation_and_tail_are_bounded(self):
         with tempfile.TemporaryDirectory() as td, \
                 mock.patch.object(server, "LOGS_DIR", td):

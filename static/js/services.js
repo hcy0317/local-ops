@@ -2,7 +2,8 @@
 /* ============================================================
    services.js — 服务监控：表格行 / 关注进程 / 折叠分区
    ============================================================ */
-import { $, el, setText, setAttr, setHidden, setDisabled, setChildren, setKpi,
+import { requestPoll } from './runtime-bus.js';
+import { $, el, setText, setAttr, setStyleProp, toggleClass, setHidden, setDisabled, setChildren, setKpi,
   setKpiUnit, reconcile, filterRows } from './dom.js';
 import { icon, iconBtn,
   post, act, toast, state, truncateMiddle,
@@ -158,7 +159,7 @@ function openServiceAppModal(s) {
 
 async function setServiceFlag(key, flag, value) {
   const result = await act(post('/api/services/flag', { key, flag, value }));
-  if (result && result.ok !== false) window.__poll();
+  if (result && result.ok !== false) requestPoll();
   return result;
 }
 
@@ -347,13 +348,13 @@ function updateServiceRow(row, svc, appIds) {
     setAttr(r.subIcon, 'title', '由 ' + origin.label + ' 启动');
   } else {
     r._originIcon = null;
-    r.subIcon.removeAttribute('title');
+    setAttr(r.subIcon, 'title', null);
   }
   setText(r.pid, svc.pid ? String(svc.pid) : '—');
   const cpuPercent = serviceCpuPercent(svc.cpu);
   if (r.ldCpuFill) {
-    r.ldCpuFill.style.width = cpuPercent <= 0
-      ? '0%' : Math.max(2, cpuPercent) + '%';
+    setStyleProp(r.ldCpuFill, 'width', cpuPercent <= 0
+      ? '0%' : Math.max(2, cpuPercent) + '%');
   }
   setHidden(r.port, svc.port == null);
   if (svc.port != null) {
@@ -361,7 +362,7 @@ function updateServiceRow(row, svc, appIds) {
     setAttr(r.port, 'title', '打开 ' + localServiceUrl(svc, svc.port));
     setAttr(r.port, 'aria-label', '打开 ' + title + '，端口 ' + svc.port);
   } else {
-    r.port.removeAttribute('aria-label');
+    setAttr(r.port, 'aria-label', null);
   }
   const full = svc.cwd || '';
   setText(r.cwd, full ? truncateMiddle(full) : '');
@@ -374,7 +375,7 @@ function updateServiceRow(row, svc, appIds) {
       r._pinned = !!svc.pinned;
       setChildren(r.pin, icon(svc.pinned ? 'pin' : 'pin-off', 15));
     }
-    r.pin.classList.toggle('active', !!svc.pinned);
+    toggleClass(r.pin, 'active', !!svc.pinned);
   }
   if (r.demote) setHidden(r.demote, !svc.promoted);
   if (r.kill) setHidden(r.kill, !hasCapability('kill_external'));
@@ -385,7 +386,7 @@ function updateServiceRow(row, svc, appIds) {
       r._linkedApp = linked;
       setChildren(r.add, icon(linked ? 'pencil' : 'plus', 15));
     }
-    r.add.classList.toggle('active', linked);
+    toggleClass(r.add, 'active', linked);
     setDisabled(r.add, linked && !appIds.has(svc.appId));
   }
   const label = (action, button) => {
@@ -464,7 +465,7 @@ function updateDiscoveryRow(row, svc) {
   const detail = svc.cwd || svc.cmd || '';
   setText(r.detail, detail ? truncateMiddle(detail, 72) : '未能读取工作目录');
   setAttr(r.detail, 'title', detail);
-  row.classList.toggle('is-offline', false);
+  toggleClass(row, 'is-offline', false);
   const canAttach = hasCapability('attach_external');
   setText(r.add, canAttach ? '加入启动台' : '创建未认领卡片');
   setAttr(r.add, 'title', canAttach ? '' : platformPresentation().lifecycleNotice);
@@ -521,7 +522,7 @@ function createWatchRow() {
         if (result && result.ok !== false) removed += 1;
       }
       if (removed) toast('已取消关注；不会结束进程');
-      window.__poll();
+      requestPoll();
     } finally {
       delete bUnwatch.dataset.busy;
       bUnwatch.disabled = false;
@@ -571,7 +572,7 @@ function createChip(kw) {
   x.setAttribute('aria-label', '删除关注关键字：' + kw);
   x.addEventListener('click', async () => {
     await act(post('/api/watch', { keyword: kw, action: 'remove' }));
-    window.__poll();
+    requestPoll();
   });
   c.append(t, x);
   return c;
@@ -580,6 +581,14 @@ function createChip(kw) {
 /* ---------------- 服务监控渲染 ---------------- */
 const cpuHistory = [], memHistory = [];
 const SPARK_CAP = 40;
+
+/* 窗口填满且所有样本相同时，下一帧相同样本不会改变折线。 */
+function pushSample(history, value) {
+  if (history.length === SPARK_CAP && history.every(sample => sample === value)) return false;
+  history.push(value);
+  if (history.length > SPARK_CAP) history.shift();
+  return true;
+}
 
 function renderSpark(id, history) {
   const svg = $(id);
@@ -625,7 +634,7 @@ function renderMineFilterChips(mine, onPick) {
   }
   for (const [key] of MINE_FILTERS) {
     const item = row._btns.get(key);
-    item.btn.classList.toggle('active', key === mineFilter);
+    toggleClass(item.btn, 'active', key === mineFilter);
     setText(item.count, String(mine.filter(s => matchMineFilter(s, key)).length));
   }
 }
@@ -669,16 +678,12 @@ export function renderServices(d, firstRender) {
   );
   setKpiUnit(statCpu, cpuPercent.toFixed(1), '%');
   setKpiUnit(statMem, memSum.toFixed(1), '%');
-  cpuHistory.push(cpuPercent);
-  memHistory.push(memSum);
-  if (cpuHistory.length > SPARK_CAP) cpuHistory.shift();
-  if (memHistory.length > SPARK_CAP) memHistory.shift();
-  renderSpark('#sparkCpu', cpuHistory);
-  renderSpark('#sparkMem', memHistory);
+  if (pushSample(cpuHistory, cpuPercent)) renderSpark('#sparkCpu', cpuHistory);
+  if (pushSample(memHistory, memSum)) renderSpark('#sparkMem', memHistory);
   const warnCount = ((state.data && state.data.apps) || [])
     .filter(a => a.portOccupied).length;
   setText(statWarn, String(warnCount));
-  statWarn.classList.toggle('bad', warnCount > 0);
+  toggleClass(statWarn, 'bad', warnCount > 0);
   setText($('#statWarnSub'), warnCount ? '需要处理' : '无需处理');
   renderPortDiscovery();
 
@@ -726,5 +731,5 @@ watchInput.addEventListener('keydown', async e => {
   if (!kw) return;
   const r = await act(post('/api/watch', { keyword: kw, action: 'add' }));
   if (r && r.ok !== false) watchInput.value = '';
-  window.__poll();
+  requestPoll();
 });
